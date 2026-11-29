@@ -2,6 +2,8 @@ JEVDB 股票研究与模拟交易平台
 
 ## 课程演示
 
+[下载 一键演示包](https://github.com/z-jl22/JEVDB/releases/tag/demo-v1)
+
 ### A 股多策略回测
 <img width="1274" height="966" alt="b604d877f101eb388fa50bd182c56803" src="https://github.com/user-attachments/assets/2d5349be-ba1f-4979-8aaf-7926fcdb94a1" />
 
