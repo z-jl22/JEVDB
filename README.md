@@ -1,4 +1,14 @@
-# JEVDB 股票研究与模拟交易平台
+JEVDB 股票研究与模拟交易平台
+
+## 课程演示
+
+[下载 一键演示包](https://github.com/z-jl22/JEVDB/releases/tag/demo-v1)
+
+### A 股多策略回测
+<img width="1274" height="966" alt="b604d877f101eb388fa50bd182c56803" src="https://github.com/user-attachments/assets/2d5349be-ba1f-4979-8aaf-7926fcdb94a1" />
+
+### 美股 NVDA 多策略回测
+<img width="1281" height="969" alt="c1c0bf74bc830ef826a411974e392248" src="https://github.com/user-attachments/assets/e3372ca2-cd5c-4741-a943-6a0bf6655810" />
 
 ## 启动工作台
 
