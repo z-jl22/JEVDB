@@ -19,7 +19,7 @@
 
 ## 图表与响应式布局
 
-- ECharts 和 Lightweight Charts 的画布、网格、文本、语义色沿用 [chartTheme.ts](stock_research/web/src/chartTheme.ts)。多策略曲线使用独立色组，基准使用灰青色。
+- ECharts 和 Lightweight Charts 的画布、网格、文本、语义色沿用 [chartTheme.ts](stock_research/web/src/chartTheme.ts)。多策略曲线使用独立色组。
 - 1140 px 及以下，行情基本面和公告移至下方。750 px 及以下，工作区进入单列布局，表格在自身区域内滚动。回测和账本提供跳至结果的入口。
 - 可操作控件保留键盘焦点。请求中、失败、空结果和已完成状态在对应工作区内呈现。
 

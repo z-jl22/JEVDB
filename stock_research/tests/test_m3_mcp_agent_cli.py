@@ -555,14 +555,14 @@ def test_cli_subcommands_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     # 3. Backtest CLI (--strategy-id and --strategy alias)
     p_bt1 = subprocess.run(
-        [sys.executable, "-m", "stock_research.cli", "backtest", "--strategy-id", "cn_daily_momentum_sentiment", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
+        [sys.executable, "-m", "stock_research.cli", "backtest", "--strategy-id", "cn_daily_price_momentum", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
         text=True,
     )
     assert p_bt1.returncode == 0, p_bt1.stderr
-    assert "cn_daily_momentum_sentiment" in p_bt1.stdout
+    assert "cn_daily_price_momentum" in p_bt1.stdout
 
     p_bt2 = subprocess.run(
         [sys.executable, "-m", "stock_research.cli", "backtest", "--strategy", "value_quality_margin_of_safety", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
@@ -640,8 +640,8 @@ def test_mcp_concurrent_gather_and_fetch_market_data_validation(tmp_path: Path) 
                 results = await asyncio.gather(
                     session.call_tool("query_stored_market_data", {"table": "market_bars", "symbol": "000858"}),
                     session.call_tool("jevdb_semantic_query", {"condition": "Positive growth", "backend": "mock", "filters": {"symbol": "000858"}}),
-                    session.call_tool("run_backtest_tool", {"strategy_id": "cn_daily_momentum_sentiment", "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"}),
-                    session.call_tool("compare_strategies_tool", {"strategy_ids": ["cn_daily_momentum_sentiment", "value_quality_margin_of_safety"], "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"}),
+                    session.call_tool("run_backtest_tool", {"strategy_id": "cn_daily_price_momentum", "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"}),
+                    session.call_tool("compare_strategies_tool", {"strategy_ids": ["cn_daily_price_momentum", "value_quality_margin_of_safety"], "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"}),
                     session.call_tool("analyze_portfolio_risk", {"holdings": [{"symbol": "000858", "weight": 0.5}, {"symbol": "601318", "weight": 0.5}]}),
                     session.call_tool("paper_account_status", {}),
                 )

@@ -107,7 +107,7 @@ def test_shared_baseline_seeding_mcp_and_cli_when_dynamic_bars_exist(
         )
 
     bt = mcp_srv.run_backtest_tool(
-        "cn_daily_momentum_sentiment",
+        "cn_daily_price_momentum",
         ["000858", "601318"],
         "2025-04-24",
         "2025-05-15",
@@ -115,14 +115,14 @@ def test_shared_baseline_seeding_mcp_and_cli_when_dynamic_bars_exist(
     assert len(bt["equity_curve"]) >= 5
 
     cmp_res = mcp_srv.compare_strategies_tool(
-        ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"],
+        ["value_quality_margin_of_safety", "cn_daily_price_momentum"],
         ["000858", "601318"],
         "2025-04-24",
         "2025-05-15",
     )
     assert set(cmp_res["results"].keys()) == {
         "value_quality_margin_of_safety",
-        "cn_daily_momentum_sentiment",
+        "cn_daily_price_momentum",
     }
 
     q = mcp_srv.query_stored_market_data(table="auto", symbol="000858")
@@ -140,7 +140,7 @@ def test_shared_baseline_seeding_mcp_and_cli_when_dynamic_bars_exist(
         [
             "backtest",
             "--strategy-id",
-            "cn_daily_momentum_sentiment",
+            "cn_daily_price_momentum",
             "--symbols",
             "000858,601318",
             "--start-date",
@@ -208,7 +208,6 @@ def test_mcp_query_stored_us_auto_and_compact_compare_list(
         "strategy_ids": ["s1", "s2"],
         "aligned_equity_curves": aligned_eq,
         "aligned_drawdown_curves": aligned_dd,
-        "benchmark_curve": [{"date": pt["date"], "equity": 100000.0 + i} for i, pt in enumerate(aligned_eq)],
         "results": {
             "s1": {"equity_curve": aligned_eq, "trades": [{"idx": i} for i in range(50)], "metrics": {"sharpe_ratio": 1.1}},
             "s2": {"equity_curve": aligned_eq, "trades": [{"idx": i} for i in range(50)], "metrics": {"sharpe_ratio": 0.9}},
@@ -297,7 +296,7 @@ def test_api_strict_validation_boundaries(isolated_env: dict[str, Path]) -> None
             client.post(
                 "/api/quant/backtest",
                 json={
-                    "strategy_id": "cn_daily_momentum_sentiment",
+                    "strategy_id": "cn_daily_price_momentum",
                     "symbols": ["000858"],
                     "start_date": "2025-04-24",
                     "end_date": "2025-05-15",
@@ -310,7 +309,7 @@ def test_api_strict_validation_boundaries(isolated_env: dict[str, Path]) -> None
             client.post(
                 "/api/quant/compare",
                 json={
-                    "strategy_ids": ["cn_daily_momentum_sentiment"],
+                    "strategy_ids": ["cn_daily_price_momentum"],
                     "symbols": ["000858"],
                     "start_date": "2025-04-24",
                     "end_date": "2025-05-15",
@@ -344,6 +343,11 @@ def test_playwright_paper_view_renders_mark_price_reject_reason_and_422_detail(
     dist_index = Path(__file__).resolve().parents[1] / "web" / "dist" / "index.html"
     assert dist_index.is_file(), f"Missing built frontend at {dist_index}"
     assert Path(CHROMIUM_BIN).exists(), f"Chromium missing at {CHROMIUM_BIN}"
+
+    with db_session(isolated_env["db_path"]) as con:
+        con.execute("""INSERT INTO market_bars VALUES
+            ('000858', 'CN', DATE '2025-05-15', 130.11, 131.66, 129.90, 130.85, 12000, 1570200, 'akshare_tx')
+        """)
 
     port = _free_port()
     app = create_app()
@@ -402,13 +406,13 @@ with sync_playwright() as p:
         "() => Array.from(document.querySelectorAll('[data-testid=\"paper-holdings\"] tbody tr td')).map(td => td.innerText.trim())"
     )
 
-    # 2. Submit same-day CN SELL 100 -> Orders table row must show REJECTED + CN T+1 reason (NOT "已成交")
+    # 2. Submit same-day CN SELL 100 and check the localized rejection status and T+1 reason.
     paper_sec.locator("select[aria-label='买卖方向']").select_option("SELL")
     paper_sec.locator("button:has-text('提交模拟订单')").click()
     paper_sec.locator(".err").wait_for(state="visible", timeout=15000)
     t1_banner = paper_sec.locator(".err").inner_text().strip()
     page.wait_for_function(
-        "() => Array.from(document.querySelectorAll('#section-paper table.data-table')).some(t => t.innerText.includes('REJECTED'))",
+        "() => Array.from(document.querySelectorAll('#section-paper table.data-table')).some(t => t.innerText.includes('已拒绝'))",
         timeout=15000,
     )
     order_rows = page.evaluate(
@@ -419,13 +423,12 @@ with sync_playwright() as p:
         "}"
     )
 
-    # 3. Trigger real FastAPI array 422 detail in UI (advance-day with short new_date) and assert formatted message (no [object Object])
-    adv_input = paper_sec.locator("input[aria-label='推进交易日']")
-    adv_input.evaluate("el => { el.type = 'text'; }")
-    adv_input.fill("2025")
+    # 3. Selecting a real session without stored bars surfaces the API's 422 detail.
+    paper_sec.get_by_role("button", name="目标交易日：2025-05-16").click()
+    paper_sec.get_by_role("group", name="目标交易日日历").get_by_role("button", name="2025-05-16").click()
     paper_sec.locator("button:has-text('推进下一交易日')").click()
     page.wait_for_function(
-        "() => { const el = document.querySelector('#section-paper .err'); return el && el.innerText.includes('new_date'); }",
+        "() => { const el = document.querySelector('#section-paper .err'); return el && el.innerText.includes('没有实际日线行情'); }",
         timeout=15000,
     )
     err_422_text = paper_sec.locator(".err").inner_text().strip()
@@ -464,13 +467,13 @@ print(json.dumps({
         assert mark_price_txt != "—"
         assert float(mark_price_txt.replace(",", "")) > 0
 
-        rejected_rows = [r for r in out["order_rows"] if len(r) >= 6 and r[4] == "REJECTED"]
+        rejected_rows = [r for r in out["order_rows"] if len(r) >= 6 and r[4] == "已拒绝"]
         assert len(rejected_rows) >= 1
         assert "T+1" in rejected_rows[0][5]
         assert rejected_rows[0][5] != "已成交"
 
         assert "[object Object]" not in out["err_422_text"]
-        assert "new_date" in out["err_422_text"]
+        assert "没有实际日线行情" in out["err_422_text"]
     finally:
         server.should_exit = True
         thread.join(timeout=5)
@@ -552,7 +555,7 @@ def test_backtest_validates_rules_override_and_null_news_published_at(
             """
         )
         res = run_backtest(
-            "cn_daily_momentum_sentiment",
+            "cn_mean_reversion_daily",
             ["000858"],
             "2025-04-24",
             "2025-05-15",
@@ -1197,6 +1200,7 @@ def test_api_paper_order_uses_trade_date_and_normalizes_cn_symbol(
             """
             INSERT INTO market_bars VALUES
             ('000858', 'CN', DATE '2026-11-25', 500.0, 510.0, 495.0, 505.0, 10000, 5050000, 'akshare_tx'),
+            ('000858', 'CN', DATE '2025-05-15', 130.11, 131.66, 129.90, 130.85, 12000, 1570200, 'akshare_tx'),
             ('600900', 'CN', DATE '2025-05-14', 28.0, 28.5, 27.8, 28.0, 10000, 280000, 'akshare_tx'),
             ('600900', 'CN', DATE '2025-05-15', 29.0, 29.5, 28.9, 29.2, 12000, 350400, 'akshare_tx')
             """
@@ -1349,7 +1353,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
     r_bt = client.post(
         "/api/quant/backtest",
         json={
-            "strategy_id": "cn_daily_momentum_sentiment",
+            "strategy_id": "cn_daily_price_momentum",
             "symbols": ["sh600900"],
             "start_date": "2025-05-14",
             "end_date": "2025-05-15",
@@ -1362,7 +1366,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
     r_cmp = client.post(
         "/api/quant/compare",
         json={
-            "strategy_ids": ["cn_daily_momentum_sentiment", "value_quality_margin_of_safety"],
+            "strategy_ids": ["cn_daily_price_momentum", "value_quality_margin_of_safety"],
             "symbols": ["600900.SH"],
             "start_date": "2025-05-14",
             "end_date": "2025-05-15",
@@ -1386,7 +1390,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
     assert len(direct_bars) == 2
     assert {b["symbol"] for b in direct_bars} == {"600900"}
     direct_bt = run_backtest(
-        "cn_daily_momentum_sentiment",
+        "cn_daily_price_momentum",
         ["600900.sh"],
         "2025-05-14",
         "2025-05-15",
@@ -1403,7 +1407,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
     assert len(mcp_q["news_events"]) == 1
 
     mcp_bt = mcp_srv.run_backtest_tool(
-        strategy_id="cn_daily_momentum_sentiment",
+        strategy_id="cn_daily_price_momentum",
         symbols=["sh600900"],
         start_date="2025-05-14",
         end_date="2025-05-15",
@@ -1412,7 +1416,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
     assert mcp_bt["symbols"] == ["600900"]
 
     mcp_cmp = mcp_srv.compare_strategies_tool(
-        strategy_ids=["cn_daily_momentum_sentiment", "value_quality_margin_of_safety"],
+        strategy_ids=["cn_daily_price_momentum", "value_quality_margin_of_safety"],
         symbols=["600900.SH"],
         start_date="2025-05-14",
         end_date="2025-05-15",
@@ -1435,7 +1439,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
         [
             "backtest",
             "--strategy-id",
-            "cn_daily_momentum_sentiment",
+            "cn_daily_price_momentum",
             "--symbols",
             "sh600900",
             "--start-date",
@@ -1502,7 +1506,7 @@ def test_cn_ticker_normalization_parity_across_rest_mcp_cli_and_backtest(
     with pytest.raises(ToolError):
         mcp_srv.submit_paper_order(symbol="   ", side="BUY", quantity=100, market="CN")
     with pytest.raises(ValueError, match="non-empty"):
-        run_backtest("cn_daily_momentum_sentiment", ["   "], "2025-05-14", "2025-05-15")
+        run_backtest("cn_daily_price_momentum", ["   "], "2025-05-14", "2025-05-15")
 
 
 def test_akshare_to_timestamp_guards_nan_nat_and_ingests_non_null_news(
@@ -1639,9 +1643,14 @@ def test_cn_normalization_in_ledger_advance_day_overrides_and_backtest_context(
     assert mark_keys == [("600900", "CN"), ("AAPL", "US")], f"Orphaned mark_prices rows: {mark_keys}"
 
     client = TestClient(create_app())
+    with db_session(isolated_env["db_path"]) as con:
+        con.execute("""INSERT INTO market_bars VALUES
+            ('600900', 'CN', DATE '2025-05-19', 35.0, 36.5, 34.9, 36.0, 10000, 360000, 'akshare_tx'),
+            ('AAPL', 'US', DATE '2025-05-19', 215.0, 216.0, 214.0, 215.0, 10000, 2150000, 'yfinance')
+        """)
     r_adv = client.post(
         "/api/paper/advance-day",
-        json={"new_date": "2025-05-17", "mark_prices": {"600900.SH": 36.0}},
+        json={"new_date": "2025-05-19"},
     )
     assert r_adv.status_code == 200, r_adv.text
     pos_api = {p["symbol"]: p for p in r_adv.json()["positions"]}
@@ -1935,7 +1944,7 @@ def test_duckdb_progress_bar_disabled_across_connections_and_clean_json_stdout(
         _duckdb.connect = lambda *a, **kw: _ConnProxy(orig_duckdb_connect(*a, **kw))  # type: ignore[assignment]
         bars = load_bars_from_duckdb(["000858"], market="CN", db_path=db_path)
         assert len(bars) >= 1
-        bt_res = run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", db_path=db_path)
+        bt_res = run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", db_path=db_path)
         assert len(bt_res.equity_curve) >= 5
     finally:
         _duckdb.connect = orig_duckdb_connect
@@ -2031,16 +2040,21 @@ def test_ledger_advance_day_unheld_and_closed_bare_us_ticker_inference(
     assert rebuy_us["accepted"] is True, rebuy_us
     assert rebuy_us["reference_price"] == pytest.approx(232.0)
 
-    # 5. REST POST /api/paper/advance-day with unheld bare US symbol -> POST /api/paper/order
+    # 5. REST advances held US positions and later prices a new US symbol from same-day bars.
+    with db_session(isolated_env["db_path"]) as con:
+        con.execute("""INSERT INTO market_bars VALUES
+            ('AAPL', 'US', DATE '2025-05-19', 232.0, 234.0, 230.0, 233.0, 10000, 2330000, 'yfinance'),
+            ('MSFT', 'US', DATE '2025-05-19', 410.0, 412.0, 408.0, 411.0, 10000, 4110000, 'yfinance')
+        """)
     client = TestClient(create_app())
     r_adv = client.post(
         "/api/paper/advance-day",
-        json={"new_date": "2025-05-18", "mark_prices": {"MSFT": 410.0}},
+        json={"new_date": "2025-05-19", "market": "US"},
     )
     assert r_adv.status_code == 200, r_adv.text
     r_ord = client.post(
         "/api/paper/order",
-        json={"symbol": "MSFT", "side": "BUY", "quantity": 1, "market": "US", "trade_date": "2025-05-18"},
+        json={"symbol": "MSFT", "side": "BUY", "quantity": 1, "market": "US", "trade_date": "2025-05-19"},
     )
     assert r_ord.status_code == 200, r_ord.text
     assert r_ord.json()["accepted"] is True, r_ord.json()
@@ -2559,7 +2573,7 @@ def test_strict_iso_dates_nat_start_end_and_normalize_bars_edge_cases(
         r_bt = client.post(
             "/api/quant/backtest",
             json={
-                "strategy_id": "cn_daily_momentum_sentiment",
+                "strategy_id": "cn_daily_price_momentum",
                 "symbols": ["000858"],
                 "start_date": bad_dt,
                 "end_date": "2025-05-15",
@@ -2571,7 +2585,7 @@ def test_strict_iso_dates_nat_start_end_and_normalize_bars_edge_cases(
         r_cmp = client.post(
             "/api/quant/compare",
             json={
-                "strategy_ids": ["cn_daily_momentum_sentiment", "value_quality_margin_of_safety"],
+                "strategy_ids": ["cn_daily_price_momentum", "value_quality_margin_of_safety"],
                 "symbols": ["000858"],
                 "start_date": "2025-04-24",
                 "end_date": bad_dt,

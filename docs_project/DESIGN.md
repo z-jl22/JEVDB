@@ -52,10 +52,10 @@
 #### 场景 C：日频量化投资、多策略对比与组合风险分析（`量化投资`）
 - **典型输入**：
   - 策略定义 `StrategySpec`：`strategy_id`、`name`、`style`（`"quant_daily"` / `"sentiment_hybrid"` / `"value"`）、`market`（`"CN"` / `"US"`）、参数 `params` 与受限声明式 AST `rules`（`buy` / `sell` / `ranking`）。
-  - 回测与对比参数：`strategy_ids`（如 `["cn_daily_momentum_sentiment", "cn_mean_reversion_daily", "value_quality_margin_of_safety"]`）、`symbols`、`start_date`、`end_date`、`initial_capital`、`seed=42`。
+  - 回测与对比参数包括 `strategy_ids`（如 `["cn_daily_price_momentum", "cn_mean_reversion_daily", "value_quality_margin_of_safety"]`）、`symbols`、`start_date`、`end_date`、`initial_capital` 和 `seed=42`。新闻动量 `cn_daily_momentum_sentiment` 需要模型连接和可用于当日判断的历史新闻标签。
 - **端到端流程**：
   1. Agent 或 Web 视图 3 通过 `save_quant_strategy` / `POST /api/quant/strategies` 保存或读取策略。
-  2. `compare_strategies_tool` / `POST /api/quant/compare` 调用确定性历史回测引擎（`stock_research/quant/backtest.py`），逐日因果计算指标、基本面与新闻情绪，输出等权基准曲线、策略净值曲线、回撤序列、`reproducibility_hash` 及风险指标（`total_return`, `cagr`, `annualized_volatility`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `max_drawdown_duration_days`, `var_95`, `cvar_95`, `win_rate`, `profit_factor`, `turnover`）。
+  2. `compare_strategies_tool` / `POST /api/quant/compare` 调用确定性历史回测引擎（`stock_research/quant/backtest.py`），逐日因果计算指标、基本面与新闻情绪，输出策略净值曲线、回撤序列、`reproducibility_hash` 及风险指标（`total_return`, `cagr`, `annualized_volatility`, `sharpe_ratio`, `sortino_ratio`, `calmar_ratio`, `max_drawdown`, `max_drawdown_duration_days`, `var_95`, `cvar_95`, `win_rate`, `profit_factor`, `turnover`）。
   3. `analyze_portfolio_risk` / `POST /api/quant/portfolio-risk` 计算组合年化波动率、95% 历史 VaR/CVaR、两两相关性矩阵 (`correlation_matrix`)、赫芬达尔指数 (`hhi`)、有效持仓数 (`effective_n`) 与板块暴露 (`sector_exposure`)。
 
 #### 场景 D：持久化模拟交易与盈亏跟踪
@@ -70,7 +70,7 @@ FastAPI 后端（`stock_research/api/app.py`）托管构建后的 React SPA（`s
 | 健康检查 | `GET /api/health` | `{"status": "ok", "jevdb_version": "0.1.0", "duckdb_version": "1.4.3"}` |
 | **1. 投研 Agent 工作台** (`data-tab="agent"`) | `GET /api/agent/stream`（SSE 事件：`status` → `tool_start` → `tool_end` → `verification` → `final_answer` / `error`），失败自动降级 `POST /api/agent/query` | `agent-input`、`agent-submit`、`tool-calls-panel`、`agent-answer`、核验结果横幅与来源标签 |
 | **2. 行情与基本面** (`data-tab="market"`) | `GET /api/market/bars`、`/api/market/sector`、`/api/market/fundamentals`、`/api/market/news`、`POST /api/market/ingest` | `market-chart`（Lightweight-Charts K 线 + 成交量）、PE/PB/ROE/负债率卡片、去重板块成分股、新闻与 EDGAR 公告 |
-| **3. 量化回测与风控** (`data-tab="quant"`) | `GET/POST /api/quant/strategies`、`POST /api/quant/backtest`、`/api/quant/compare`、`/api/quant/portfolio-risk` | `backtest-chart`（ECharts 多策略净值/基准/回撤曲线）、策略对比表、组合风险 KPI 与相关性矩阵热力图 |
+| **3. 量化回测与风控** (`data-tab="quant"`) | `GET /api/quant/strategies`、`POST /api/quant/compare` | `backtest-chart`（ECharts 多策略净值与回撤图）、策略绩效表 |
 | **4. 模拟持仓与盈亏** (`data-tab="paper"`) | `GET /api/paper/account`、`POST /api/paper/order`、`/api/paper/advance-day`、`/api/paper/reset` | `paper-holdings` 持仓表（含 `sellable_qty`）、`paper-pnl-chart`（ECharts 资产与累计盈亏曲线）、委托/成交明细 |
 
 ---

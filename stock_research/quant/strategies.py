@@ -364,17 +364,22 @@ def _eval_validated_node(
     features: dict[str, Any],
     params: dict[str, Any],
     prev_features: dict[str, Any] | None,
+    conditions: list[dict[str, Any]] | None = None,
 ) -> bool:
-    if "all" in node:
-        return all(_eval_validated_node(c, features, params, prev_features) for c in node["all"])
-    if "and" in node:
-        return all(_eval_validated_node(c, features, params, prev_features) for c in node["and"])
-    if "any" in node:
-        return any(_eval_validated_node(c, features, params, prev_features) for c in node["any"])
-    if "or" in node:
-        return any(_eval_validated_node(c, features, params, prev_features) for c in node["or"])
+    for key in ("all", "and", "any", "or"):
+        if key in node:
+            decisive = key in ("any", "or")
+            start = len(conditions) if conditions is not None else 0
+            for child in node[key]:
+                offset = len(conditions) if conditions is not None else 0
+                if _eval_validated_node(child, features, params, prev_features, conditions) == decisive:
+                    # Keep only the branch that decided a short-circuit result.
+                    if conditions is not None:
+                        del conditions[start:offset]
+                    return decisive
+            return not decisive
     if "not" in node:
-        return not _eval_validated_node(node["not"], features, params, prev_features)
+        return not _eval_validated_node(node["not"], features, params, prev_features, conditions)
     if "const" in node:
         return bool(node["const"])
 
@@ -382,7 +387,19 @@ def _eval_validated_node(
     cur_left = features.get(left_key)
     prev_left = prev_features.get(left_key) if prev_features is not None else features.get(f"{left_key}_prev")
     cur_right, prev_right, explicit_none = _resolve_operand(node, features, params, prev_features)
-    return _compare_values(node["op"], cur_left, cur_right, prev_left, prev_right, explicit_none)
+    op = node["op"]
+    met = _compare_values(op, cur_left, cur_right, prev_left, prev_right, explicit_none)
+    if conditions is not None:
+        reference = node.get("ref")
+        if isinstance(node.get("right"), dict):
+            reference = node["right"].get("field") or node["right"].get("ref")
+        condition = {"field": left_key, "op": op, "actual": cur_left, "target": cur_right, "met": met}
+        if reference:
+            condition["reference"] = reference
+        if op in {"cross_above", "cross_below"}:
+            condition.update(previous_actual=prev_left, previous_target=prev_right)
+        conditions.append(condition)
+    return met
 
 
 def evaluate_rule(
@@ -527,6 +544,7 @@ def evaluate_strategy_signals(
     *,
     has_position: bool = False,
     hold_days: int = 0,
+    include_conditions: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a StrategySpec causally on a single day's features."""
     validate_rules(spec.rules)
@@ -537,31 +555,72 @@ def evaluate_strategy_signals(
 
     params = spec.params if spec.params is not None else {}
     _validate_strategy_params(params)
+
+    def signal(action: str, reason: str, conditions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        result: dict[str, Any] = {"action": action, "score": score, "reason": reason}
+        if include_conditions:
+            result["conditions"] = conditions or []
+        return result
+
     if has_position:
         unrealized = ctx.get("unrealized_return")
         stop_loss = params.get("stop_loss_pct")
         if stop_loss is not None and _is_finite_number(unrealized):
             if float(unrealized) <= -abs(float(stop_loss)):
-                return {"action": "SELL", "score": score, "reason": "stop_loss"}
+                return signal("SELL", "stop_loss", [{
+                    "field": "unrealized_return", "op": "<=", "actual": unrealized,
+                    "target": -abs(float(stop_loss)), "met": True,
+                }])
 
         take_profit = params.get("take_profit_pct")
         if take_profit is not None and _is_finite_number(unrealized):
             if float(unrealized) >= abs(float(take_profit)):
-                return {"action": "SELL", "score": score, "reason": "take_profit"}
+                return signal("SELL", "take_profit", [{
+                    "field": "unrealized_return", "op": ">=", "actual": unrealized,
+                    "target": abs(float(take_profit)), "met": True,
+                }])
 
         sell_rule = spec.rules.get("sell")
         if sell_rule is not None:
             raw_min_hold = params.get("min_hold_days")
             min_hold = 0 if raw_min_hold is None else int(raw_min_hold)
-            if int(hold_days) >= min_hold and evaluate_rule(sell_rule, ctx, params, prev_features):
-                return {"action": "SELL", "score": score, "reason": "sell_rule"}
+            conditions = [] if include_conditions else None
+            if int(hold_days) >= min_hold and _eval_validated_node(sell_rule, ctx, params, prev_features, conditions):
+                return signal("SELL", "sell_rule", conditions)
 
     buy_rule = spec.rules.get("buy")
-    if buy_rule is not None and evaluate_rule(buy_rule, ctx, params, prev_features):
-        return {"action": "BUY", "score": score, "reason": "buy_rule"}
+    conditions = [] if include_conditions else None
+    if buy_rule is not None and _eval_validated_node(buy_rule, ctx, params, prev_features, conditions):
+        return signal("BUY", "buy_rule", conditions)
 
-    return {"action": "HOLD", "score": score, "reason": "no_signal"}
+    return signal("HOLD", "no_signal")
 
+
+SENTIMENT_MOMENTUM_STRATEGY_ID = "cn_daily_momentum_sentiment"
+PRICE_MOMENTUM_STRATEGY_ID = "cn_daily_price_momentum"
+MEAN_REVERSION_STRATEGY_ID = "cn_mean_reversion_daily"
+_MOMENTUM_PARAMS = {
+    "sma_short_window": 3,
+    "sma_long_window": 6,
+    "momentum_window": 3,
+    "rsi_window": 6,
+    "min_momentum": 0.003,
+    "rsi_overbought": 82.0,
+    "stop_loss_pct": 0.06,
+    "take_profit_pct": 0.15,
+    "max_weight": 0.20,
+}
+_MOMENTUM_ENTRY = [
+    {"field": "sma_short", "op": ">", "ref": "sma_long"},
+    {"field": "momentum_return", "op": ">=", "param": "min_momentum"},
+]
+_MOMENTUM_EXIT = [
+    {"all": [
+        {"field": "close", "op": "<", "ref": "sma_short"},
+        {"field": "momentum_return", "op": "<", "value": 0.0},
+    ]},
+    {"field": "rsi", "op": ">=", "param": "rsi_overbought"},
+]
 
 BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
     "value_quality_margin_of_safety": StrategySpec(
@@ -638,29 +697,36 @@ BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
         source="builtin",
         version=1,
     ),
-    "cn_daily_momentum_sentiment": StrategySpec(
-        strategy_id="cn_daily_momentum_sentiment",
+    PRICE_MOMENTUM_STRATEGY_ID: StrategySpec(
+        strategy_id=PRICE_MOMENTUM_STRATEGY_ID,
+        name="CN Daily Price Momentum",
+        style="quant_daily",
+        market="CN",
+        description="Daily A-share momentum strategy using price trends and RSI.",
+        params=dict(_MOMENTUM_PARAMS),
+        rules={
+            "buy": {"any": _MOMENTUM_ENTRY},
+            "sell": {"any": _MOMENTUM_EXIT},
+            "ranking": {"field": "momentum_return", "order": "desc"},
+        },
+        created_at="2026-11-29T00:00:00Z",
+        source="builtin",
+    ),
+    SENTIMENT_MOMENTUM_STRATEGY_ID: StrategySpec(
+        strategy_id=SENTIMENT_MOMENTUM_STRATEGY_ID,
         name="CN Daily Momentum & News Sentiment",
         style="sentiment_hybrid",
         market="CN",
         description=(
             "Daily-frequency A-share momentum and news-sentiment hybrid strategy entering on "
-            "positive trend/momentum with non-negative sentiment and exiting on sentiment reversal "
+            "positive trend/momentum with non-negative model-classified sentiment and exiting on sentiment reversal "
             "or momentum breakdown."
         ),
         params={
-            "sma_short_window": 3,
-            "sma_long_window": 6,
-            "momentum_window": 3,
-            "rsi_window": 6,
-            "min_momentum": 0.003,
+            **_MOMENTUM_PARAMS,
             "min_sentiment": 0.0,
             "negative_sentiment_exit": -0.4,
-            "rsi_overbought": 82.0,
             "sentiment_lookback_days": 3,
-            "stop_loss_pct": 0.06,
-            "take_profit_pct": 0.15,
-            "max_weight": 0.20,
         },
         rules={
             "buy": {
@@ -668,8 +734,7 @@ BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
                     {"field": "sentiment_score", "op": ">=", "param": "min_sentiment"},
                     {
                         "any": [
-                            {"field": "sma_short", "op": ">", "ref": "sma_long"},
-                            {"field": "momentum_return", "op": ">=", "param": "min_momentum"},
+                            *_MOMENTUM_ENTRY,
                             {"field": "sentiment_score", "op": ">=", "value": 0.5},
                         ]
                     },
@@ -678,13 +743,7 @@ BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
             "sell": {
                 "any": [
                     {"field": "sentiment_score", "op": "<=", "param": "negative_sentiment_exit"},
-                    {
-                        "all": [
-                            {"field": "close", "op": "<", "ref": "sma_short"},
-                            {"field": "momentum_return", "op": "<", "value": 0.0},
-                        ]
-                    },
-                    {"field": "rsi", "op": ">=", "param": "rsi_overbought"},
+                    *_MOMENTUM_EXIT,
                 ]
             },
             "ranking": {"field": "momentum_return", "order": "desc"},
@@ -693,14 +752,14 @@ BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
         source="builtin",
         version=1,
     ),
-    "cn_mean_reversion_daily": StrategySpec(
-        strategy_id="cn_mean_reversion_daily",
+    MEAN_REVERSION_STRATEGY_ID: StrategySpec(
+        strategy_id=MEAN_REVERSION_STRATEGY_ID,
         name="CN Daily Mean Reversion (Z-Score + RSI)",
         style="quant_daily",
         market="CN",
         description=(
             "Short-term daily quantitative mean-reversion strategy buying oversold pullbacks "
-            "and exiting on mean reversion or overbought bounces while avoiding severe negative news."
+            "and exiting on mean reversion or overbought bounces."
         ),
         params={
             "zscore_window": 5,
@@ -709,21 +768,15 @@ BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
             "exit_zscore": 0.6,
             "rsi_oversold": 35.0,
             "rsi_overbought": 72.0,
-            "min_sentiment": -0.5,
             "stop_loss_pct": 0.05,
             "take_profit_pct": 0.08,
             "max_weight": 0.20,
         },
         rules={
             "buy": {
-                "all": [
-                    {"field": "sentiment_score", "op": ">", "param": "min_sentiment"},
-                    {
-                        "any": [
-                            {"field": "zscore_close", "op": "<=", "param": "entry_zscore"},
-                            {"field": "rsi", "op": "<=", "param": "rsi_oversold"},
-                        ]
-                    },
+                "any": [
+                    {"field": "zscore_close", "op": "<=", "param": "entry_zscore"},
+                    {"field": "rsi", "op": "<=", "param": "rsi_oversold"},
                 ]
             },
             "sell": {
@@ -736,7 +789,7 @@ BUILTIN_STRATEGIES: dict[str, StrategySpec] = {
         },
         created_at="2026-11-26T00:00:00Z",
         source="builtin",
-        version=1,
+        version=2,
     ),
 }
 
@@ -801,6 +854,18 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _load_strategy_file(path: Path, *, con: Any | None = None) -> StrategySpec:
+    stored = StrategySpec.from_dict(_loads_strict_json(path.read_text(encoding="utf-8")))
+    builtin = BUILTIN_STRATEGIES.get(path.stem)
+    if (builtin is not None and stored.strategy_id == builtin.strategy_id
+            and stored.source == "builtin" and stored.version < builtin.version):
+        _atomic_write_json(path, builtin.to_dict())
+        if con is not None:
+            _upsert_duckdb(con, builtin)
+        return builtin
+    return stored
+
+
 def ensure_builtin_strategies(
     strategy_dir: str | Path | None = None,
     *,
@@ -817,7 +882,7 @@ def ensure_builtin_strategies(
             _atomic_write_json(file_path, spec.to_dict())
             stored = spec
         else:
-            stored = StrategySpec.from_dict(_loads_strict_json(file_path.read_text(encoding="utf-8")))
+            stored = _load_strategy_file(file_path)
         if con is not None:
             _upsert_duckdb(con, stored)
         result.append(stored)
@@ -853,11 +918,11 @@ def get_strategy(
     target_dir = Path(strategy_dir) if strategy_dir is not None else _default_strategy_dir()
     file_path = target_dir / f"{sid}.json"
     if file_path.exists():
-        return StrategySpec.from_dict(_loads_strict_json(file_path.read_text(encoding="utf-8")))
+        return _load_strategy_file(file_path, con=con)
     if sid in BUILTIN_STRATEGIES:
         ensure_builtin_strategies(target_dir, overwrite=False, con=con)
         if file_path.exists():
-            return StrategySpec.from_dict(_loads_strict_json(file_path.read_text(encoding="utf-8")))
+            return _load_strategy_file(file_path, con=con)
         return BUILTIN_STRATEGIES[sid]
     if con is not None:
         try:

@@ -18,6 +18,11 @@ from stock_research.config import get_settings
 
 _CONNECT_LOCK = threading.RLock()
 _SCHEMA_LOCK = threading.RLock()
+NEWS_SENTIMENT_JOIN = """
+    LEFT JOIN news_sentiment_analysis a ON a.event_id = n.event_id
+        AND a.market = n.market AND a.symbol = n.symbol
+        AND a.title IS NOT DISTINCT FROM n.title AND a.summary IS NOT DISTINCT FROM n.summary
+"""
 _REQUIRED_TABLES = frozenset(
     {
         "assets",

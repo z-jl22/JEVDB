@@ -756,8 +756,6 @@ def _compact_backtest_payload(payload: dict[str, Any], max_bytes: int = 16000) -
             }
         elif isinstance(out.get("aligned_drawdown_curves"), list):
             out["aligned_drawdown_curves"] = _thin_curve(out["aligned_drawdown_curves"], keep=curve_keep)
-        if isinstance(out.get("benchmark_curve"), list):
-            out["benchmark_curve"] = _thin_curve(out["benchmark_curve"], keep=curve_keep)
         if isinstance(out.get("trade_logs"), dict):
             out["trade_logs"] = {
                 k: ((v[-trades_keep:] if trades_keep > 0 else []) if isinstance(v, list) and len(v) > trades_keep else v)
@@ -789,7 +787,7 @@ def _compact_backtest_payload(payload: dict[str, Any], max_bytes: int = 16000) -
             return out
 
     # Final fallback: trim bulky secondary metadata if many strategies still exceed max_bytes
-    for drop_key in ("trade_logs", "aligned_drawdown_curves", "aligned_equity_curves", "benchmark_curve", "assumptions"):
+    for drop_key in ("trade_logs", "aligned_drawdown_curves", "aligned_equity_curves", "assumptions"):
         if drop_key in out:
             out.pop(drop_key, None)
             if _serialized_len(out) <= max_bytes:
@@ -968,7 +966,6 @@ def paper_account_status(
             summary["orders"] = svc.get_orders(limit=int(limit))
         if include_fills:
             summary["fills"] = svc.get_fills(limit=int(limit))
-        summary["simplification_assumptions"] = svc.get_simplification_assumptions()
         return _json_safe(summary)
     except Exception as exc:
         raise ToolError(f"paper_account_status failed: {exc}") from exc

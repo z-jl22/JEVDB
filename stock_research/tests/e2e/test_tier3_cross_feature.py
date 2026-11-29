@@ -22,6 +22,7 @@ from stock_research.tests.e2e.test_tier1_features import (
     _new_ledger,
     _next_day,
     _prepare_bars_for_quant,
+    _seed_web_paper_bars,
     _start_web_backend,
     _stop_web_backend,
     _to_dict,
@@ -174,7 +175,7 @@ def test_T3_05_strategy_save_to_backtest_to_risk_metrics(e2e_mode: str, isolated
 def test_T3_06_compare_strategies_to_portfolio_risk(e2e_mode: str, isolated_env: dict[str, Path]):
     _prepare_bars_for_quant(e2e_mode, isolated_env)
     risk_mod = _get_risk_mod(e2e_mode)
-    sids = ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"]
+    sids = ["value_quality_margin_of_safety", "cn_daily_price_momentum"]
     if e2e_mode == "live":
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
@@ -209,21 +210,21 @@ def test_T3_07_backtest_signal_to_paper_order_and_persistence(e2e_mode: str, iso
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
         bt_mod = importlib.import_module("stock_research.quant.backtest")
-        bt = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
+        bt = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
-        bt = ch.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        bt = ch.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
     first_buy = next(t for t in bt["trades"] if t["side"] == "BUY" and t.get("status", "FILLED") == "FILLED")
     sym = first_buy["symbol"]
     bar = {"open": first_buy["price"], "high": first_buy["price"] + 1.0, "low": first_buy["price"] - 1.0, "close": first_buy["price"], "prev_close": first_buy["price"]}
 
     svc1 = _new_ledger(e2e_mode, isolated_env["ledger_db_path"])
-    svc1.reset_account(100000.0)
+    svc1.reset_account(100000.0, initial_date="2025-05-14")
     d1 = svc1.get_account_summary()["current_date"]
     d2 = _next_day(d1, 1)
-    b_res = svc1.submit_order(sym, "BUY", 100, market="CN", trade_date=d1, reference_bar=bar, strategy_id="cn_daily_momentum_sentiment")
+    b_res = svc1.submit_order(sym, "BUY", 100, market="CN", trade_date=d1, reference_bar=bar, strategy_id="cn_daily_price_momentum")
     assert b_res["accepted"] is True
     # T+1 block on same day
     assert svc1.submit_order(sym, "SELL", 100, market="CN", trade_date=d1, reference_bar=bar)["accepted"] is False
@@ -231,10 +232,10 @@ def test_T3_07_backtest_signal_to_paper_order_and_persistence(e2e_mode: str, iso
 
     svc2 = _new_ledger(e2e_mode, isolated_env["ledger_db_path"])
     svc2.advance_day(d2, {sym: first_buy["price"]})
-    s_res = svc2.submit_order(sym, "SELL", 100, market="CN", trade_date=d2, reference_bar=bar, strategy_id="cn_daily_momentum_sentiment")
+    s_res = svc2.submit_order(sym, "SELL", 100, market="CN", trade_date=d2, reference_bar=bar, strategy_id="cn_daily_price_momentum")
     assert s_res["accepted"] is True and s_res["stamp_duty"] > 0
     orders = svc2.get_orders()
-    assert any(o.get("strategy_id") == "cn_daily_momentum_sentiment" for o in orders)
+    assert any(o.get("strategy_id") == "cn_daily_price_momentum" for o in orders)
 
 
 def test_T3_08_mcp_quant_and_paper_tools_chain(e2e_mode: str, isolated_env: dict[str, Path]):
@@ -331,7 +332,7 @@ def test_T3_11_ui_agent_submit_to_sse_trace_to_answer(e2e_mode: str, isolated_en
 def test_T3_12_api_strategy_compare_to_ui_backtest_chart(e2e_mode: str, isolated_env: dict[str, Path], playwright_runner):
     handle, base_url = _start_web_backend(e2e_mode, isolated_env)
     try:
-        _http_json("POST", f"{base_url}/api/quant/compare", {"strategy_ids": ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"], "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"})
+        _http_json("POST", f"{base_url}/api/quant/compare", {"strategy_ids": ["value_quality_margin_of_safety", "cn_daily_price_momentum"], "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"})
         res = playwright_runner.run_steps([
             {"action": "goto", "url": f"{base_url}/"},
             {"action": "click_if_present", "selector": "[data-tab='quant']"},
@@ -347,9 +348,10 @@ def test_T3_12_api_strategy_compare_to_ui_backtest_chart(e2e_mode: str, isolated
 
 @pytest.mark.playwright
 def test_T3_13_api_paper_order_to_ui_holdings_and_pnl_persist(e2e_mode: str, isolated_env: dict[str, Path], playwright_runner):
+    _seed_web_paper_bars(e2e_mode, isolated_env["db_path"])
     handle, base_url = _start_web_backend(e2e_mode, isolated_env)
     try:
-        _, reset_res = _http_json("POST", f"{base_url}/api/paper/reset", {"initial_capital": 100000.0})
+        _, reset_res = _http_json("POST", f"{base_url}/api/paper/reset", {"initial_capital": 100000.0, "initial_date": "2025-05-14"})
         _, acc0 = _http_json("GET", f"{base_url}/api/paper/account")
         d1 = acc0.get("current_date") or reset_res.get("current_date")
         d2 = _next_day(d1, 1)

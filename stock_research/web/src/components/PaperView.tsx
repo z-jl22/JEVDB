@@ -4,22 +4,26 @@ import {
   apiJson,
   formatNumber,
   type PaperAccountResponse,
+  type PaperFeeSettings,
 } from "../api";
 import { chartTheme } from "../chartTheme";
+import TradingDatePicker from "./TradingDatePicker";
 
-function nextIsoDay(baseIso: string): string {
-  const parts = baseIso.slice(0, 10).split("-").map(Number);
-  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  }
-  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
-  dt.setUTCDate(dt.getUTCDate() + 1);
-  return dt.toISOString().slice(0, 10);
-}
+type PaperAction = "order" | "advance" | "reset" | "fees";
 
-type PaperAction = "order" | "advance" | "reset";
+const defaultInitialCapital = 100_000;
+const maxInitialCapital = 1e12;
+
+const feeFields = [
+  { key: "slippage_bps", label: "滑点（基点）", scale: 1, max: 10000 },
+  { key: "cn_commission_rate", label: "A 股佣金率（%）", scale: 100, max: 100 },
+  { key: "cn_min_commission", label: "A 股最低佣金（元）", scale: 1, max: 1e12 },
+  { key: "cn_transfer_rate", label: "A 股过户费率（%）", scale: 100, max: 100 },
+  { key: "cn_stamp_duty_rate", label: "A 股卖出印花税率（%）", scale: 100, max: 100 },
+  { key: "us_commission_rate", label: "美股佣金率（%）", scale: 100, max: 100 },
+  { key: "us_min_commission", label: "美股最低佣金（账户币种）", scale: 1, max: 1e12 },
+  { key: "us_per_share_fee", label: "美股每股费用（账户币种）", scale: 1, max: 1e12 },
+] as const;
 
 export default function PaperView() {
   const [account, setAccount] = useState<PaperAccountResponse | null>(null);
@@ -32,7 +36,11 @@ export default function PaperView() {
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
   const [quantity, setQuantity] = useState(100);
   const [limitPrice, setLimitPrice] = useState("");
-  const [advanceDate, setAdvanceDate] = useState("");
+  const [selectedAdvanceDate, setSelectedAdvanceDate] = useState<string | null>(null);
+  const [resetDate, setResetDate] = useState("");
+  const [resetCapital, setResetCapital] = useState(String(defaultInitialCapital));
+  const [resetOpen, setResetOpen] = useState(false);
+  const [feeEdits, setFeeEdits] = useState<Partial<Record<keyof PaperFeeSettings, string>>>({});
 
   const [feedback, setFeedback] = useState<{ action: PaperAction; ok: boolean; msg: string } | null>(null);
   const [accountError, setAccountError] = useState("");
@@ -41,15 +49,27 @@ export default function PaperView() {
   const resetDialog = useRef<HTMLDialogElement>(null);
   const pnlElRef = useRef<HTMLDivElement | null>(null);
   const pnlChartRef = useRef<echarts.ECharts | null>(null);
+  const currentDate = account?.current_date || "";
+  const savedFees = account?.fee_settings;
+  const marketToday = account?.market_today?.[market];
+  const holdingMarkets = account?.positions.map((position) => position.market) ?? [];
+  const advanceMaxDate = holdingMarkets.length && account?.market_today
+    ? (holdingMarkets.includes("US") ? account.market_today.US : account.market_today.CN)
+    : marketToday;
+  const nextTradeDate = account?.next_trade_dates?.[market];
+  const advanceDate = selectedAdvanceDate ?? nextTradeDate ?? "";
+  const canAdvance = Boolean(nextTradeDate && advanceDate > currentDate && (!advanceMaxDate || advanceDate <= advanceMaxDate));
+  const beyondMarketToday = Boolean(marketToday && currentDate > marketToday);
+  const initialCapital = Number(resetCapital);
+  const validInitialCapital = initialCapital >= 0.01 && initialCapital <= maxInitialCapital
+    && Number(initialCapital.toFixed(2)) === initialCapital;
 
   const fetchAccount = useCallback(async () => {
     try {
       const data = await apiJson<PaperAccountResponse>("/api/paper/account");
       setAccount(data);
       setAccountError("");
-      if (data.current_date) {
-        setAdvanceDate(nextIsoDay(data.current_date));
-      }
+      setSelectedAdvanceDate(null);
     } catch (err) {
       setAccountError(err instanceof Error ? err.message : "模拟账户加载失败");
     } finally {
@@ -234,18 +254,20 @@ export default function PaperView() {
   };
 
   const handleAdvanceDay = async () => {
-    if (!advanceDate) return;
+    if (!canAdvance) return;
     setSubmitting(true);
     setFeedback(null);
     try {
-      await apiJson("/api/paper/advance-day", {
+      const { current_date: newDate } = await apiJson<Pick<PaperAccountResponse, "current_date">>("/api/paper/advance-day", {
         method: "POST",
-        body: JSON.stringify({ new_date: advanceDate }),
+        body: JSON.stringify({ new_date: advanceDate, market }),
       });
       setFeedback({
         action: "advance",
         ok: true,
-        msg: `交易日已推进至 ${advanceDate}（昨日买入 A 股持仓已解锁可卖数量）。`,
+        msg: newDate === advanceDate
+          ? `交易日已推进至 ${newDate}。`
+          : `已跳过休市日，交易日推进至 ${newDate}。`,
       });
       await fetchAccount();
     } catch (err) {
@@ -263,11 +285,11 @@ export default function PaperView() {
     setSubmitting(true);
     setFeedback(null);
     try {
-      await apiJson("/api/paper/reset", {
+      const reset = await apiJson<Pick<PaperAccountResponse, "current_date" | "initial_capital">>("/api/paper/reset", {
         method: "POST",
-        body: JSON.stringify({ initial_capital: 100000.0 }),
+        body: JSON.stringify({ initial_capital: initialCapital, market, initial_date: resetDate || undefined }),
       });
-      setFeedback({ action: "reset", ok: true, msg: "模拟账户已重置为初始资金 ¥100,000.00。" });
+      setFeedback({ action: "reset", ok: true, msg: `模拟账户已重置，起始交易日为 ${reset.current_date}，初始资金为 ¥${formatNumber(reset.initial_capital)}。` });
       await fetchAccount();
     } catch (err) {
       setFeedback({
@@ -275,6 +297,30 @@ export default function PaperView() {
         ok: false,
         msg: err instanceof Error ? err.message : "账户重置失败",
       });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveFees = async (event: FormEvent) => {
+    event.preventDefault();
+    const updates: Partial<PaperFeeSettings> = {};
+    for (const { key, scale } of feeFields) {
+      const value = feeEdits[key];
+      if (value !== undefined) updates[key] = Number(value) / scale;
+    }
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const feeSettings = await apiJson<PaperFeeSettings>("/api/paper/fees", {
+        method: "PATCH",
+        body: JSON.stringify(updates),
+      });
+      setAccount((previous) => previous && { ...previous, fee_settings: feeSettings });
+      setFeeEdits({});
+      setFeedback({ action: "fees", ok: true, msg: "费用设置已保存，将用于后续模拟订单。" });
+    } catch (err) {
+      setFeedback({ action: "fees", ok: false, msg: err instanceof Error ? err.message : "费用设置保存失败。" });
     } finally {
       setSubmitting(false);
     }
@@ -297,6 +343,9 @@ export default function PaperView() {
             onClick={() => portfolioHeading.current?.focus()}>查看权益与持仓</button>
           <span className="text-badge">模拟账户</span>
         </div>
+        <p className="muted account-reset-note">
+          在「账户管理」中选择「重置账户」，可以修改<strong>初始资金</strong>和<strong>起始交易日</strong>。确认重置后会清空持仓、委托、成交和净值历史。
+        </p>
         {accountError && (
           <div className="err" role="alert">账户刷新失败：{accountError}{account && "。当前显示上次账户数据。"}
             <button type="button" className="btn-mini" disabled={submitting} onClick={() => void fetchAccount()}>重试</button>
@@ -306,6 +355,7 @@ export default function PaperView() {
         <div className="kpi-card">
           <div className="kpi-label">账户总资产</div>
           <div className="kpi-val">¥{formatNumber(account?.total_equity)}</div>
+          {account && <small className="muted">初始资金 ¥{formatNumber(account.initial_capital)}</small>}
         </div>
         <div className="kpi-card">
           <div className="kpi-label">当前模拟交易日</div>
@@ -347,7 +397,10 @@ export default function PaperView() {
         <select
           className="select"
           value={market}
-          onChange={(e) => setMarket(e.target.value === "US" ? "US" : "CN")}
+          onChange={(e) => {
+            setMarket(e.target.value === "US" ? "US" : "CN");
+            setSelectedAdvanceDate(null);
+          }}
           aria-label="下单市场"
         >
           <option value="CN">A股 (CN T+1)</option>
@@ -400,44 +453,81 @@ export default function PaperView() {
           />
         </label>
         )}
-        <button type="submit" className="btn wide" disabled={submitting}>
+        <details className="disclosure wide">
+          <summary>市价单与限价单说明</summary>
+          <p><strong>市价单</strong>　选择买卖方向并填写股数即可提交。系统以当前模拟交易日的开盘价为基准，买入加滑点，卖出减滑点。算出的成交价超出当日最低价与最高价的范围时，订单会被拒绝。</p>
+          <p><strong>限价单</strong>　选择买卖方向，填写股数和限价。买入限价是你愿意支付的最高价，卖出限价是你愿意接受的最低价。系统在提交时按当日开盘价判断，开盘价不满足限价条件时会立即拒单。</p>
+        </details>
+        <button type="submit" className="btn wide" disabled={submitting || beyondMarketToday}>
           提交模拟订单
         </button>
 
       </form>
+      {beyondMarketToday && <p className="err" role="status">账户日期晚于所选市场的实际日期，暂时无法下单。</p>}
       {renderFeedback("order")}
       <div className="setup-create flow">
         <h3>交易日管理</h3>
-        <label className="field"><span>下一交易日</span>
-          <input className="input" type="date" value={advanceDate}
-            onChange={(e) => setAdvanceDate(e.target.value)} aria-label="推进交易日" />
-        </label>
-        <button type="button" className="btn btn-secondary" disabled={submitting || !advanceDate}
+        <TradingDatePicker key={`${market}-${currentDate}-${[...new Set(holdingMarkets)].sort().join()}`}
+          label="目标交易日" purpose="advance" market={market} value={advanceDate}
+          minDate={nextTradeDate ?? undefined} maxDate={advanceMaxDate}
+          disabled={submitting || !nextTradeDate} onChange={setSelectedAdvanceDate} />
+        <p className="muted">{nextTradeDate
+          ? `可推进范围为 ${nextTradeDate} 至 ${advanceMaxDate ?? "市场当地今天"}，提交时校验当天行情。`
+          : "截至实际日期，账户当前日期之后暂无可推进的交易日。"}</p>
+        <button type="button" className="btn btn-secondary" disabled={submitting || !canAdvance}
           onClick={() => void handleAdvanceDay()}>推进下一交易日</button>
         {renderFeedback("advance")}
       </div>
       <details className="disclosure">
         <summary>交易规则与费用</summary>
-        <p>模拟 A 股实行 T+1、100 股整手买入和 ±10% 涨跌幅限制。默认滑点 5bps，佣金 0.03%（最低 ¥5），过户费 0.001%，卖出印花税 0.05%。</p>
+        <p>模拟 A 股实行 T+1、100 股整手买入和 ±10% 涨跌幅限制。</p>
+        {savedFees && (
+          <form className="flow" onSubmit={handleSaveFees}>
+            {feeFields.map(({ key, label, scale, max }) => (
+              <label className="field" key={key}>
+                <span>{label}</span>
+                <input className="input" type="number" min={0} max={max} step="any" required
+                  value={feeEdits[key] ?? Number((savedFees[key] * scale).toPrecision(14))}
+                  disabled={submitting}
+                  onChange={(event) => setFeeEdits({ ...feeEdits, [key]: event.target.value })} />
+              </label>
+            ))}
+            <button type="submit" className="btn btn-secondary" disabled={submitting || !Object.keys(feeEdits).length}>保存费用设置</button>
+            {renderFeedback("fees")}
+          </form>
+        )}
       </details>
       <div className="setup-create flow">
         <h3>账户管理</h3>
         <button type="button" className="btn btn-danger" disabled={submitting}
-          onClick={() => resetDialog.current?.showModal()}>重置账户</button>
+          onClick={() => {
+            setResetDate("");
+            setResetCapital(String(account?.initial_capital ?? defaultInitialCapital));
+            setResetOpen(true);
+            resetDialog.current?.showModal();
+          }}>重置账户</button>
         {renderFeedback("reset")}
       </div>
-      <dialog ref={resetDialog} className="confirm-dialog" aria-labelledby="reset-title" aria-describedby="reset-description">
-        <form method="dialog" className="flow">
+      <dialog ref={resetDialog} className="confirm-dialog" aria-labelledby="reset-title" aria-describedby="reset-description"
+        onClose={() => setResetOpen(false)}>
+        <div className="flow">
           <h2 id="reset-title">重置模拟账户？</h2>
-          <p id="reset-description">持仓、委托、成交和净值历史将被永久清空。模拟资金将恢复为 ¥100,000.00。</p>
+          <p id="reset-description">重置会永久清空持仓、委托、成交和净值历史。</p>
+          <label className="field">
+            <span>初始资金（元）</span>
+            <input className="input" type="number" min={0.01} max={maxInitialCapital} step={0.01}
+              value={resetCapital} onChange={(event) => setResetCapital(event.target.value)} required />
+          </label>
+          {resetOpen && <TradingDatePicker label="起始交易日" purpose="reset" market={market} value={resetDate}
+            anchorDate={currentDate} maxDate={marketToday} onChange={setResetDate} />}
           <div className="dialog-actions">
-            <button className="btn btn-secondary" autoFocus>取消</button>
-            <button className="btn btn-danger" type="button" onClick={() => {
+            <button className="btn btn-secondary" type="button" autoFocus onClick={() => resetDialog.current?.close()}>取消</button>
+            <button className="btn btn-danger" type="button" disabled={!validInitialCapital || Boolean(marketToday && resetDate > marketToday)} onClick={() => {
               resetDialog.current?.close();
               void handleReset();
             }}>确认重置</button>
           </div>
-        </form>
+        </div>
       </dialog>
 
         </aside>

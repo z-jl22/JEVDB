@@ -1246,11 +1246,11 @@ def ensure_builtin_strategies(strategy_dir: Path) -> list[StrategySpec]:
             source="builtin",
         ),
         StrategySpec(
-            strategy_id="cn_daily_momentum_sentiment",
-            name="A股日频动量与语义情绪策略",
+            strategy_id="cn_daily_price_momentum",
+            name="A股日频价格动量策略",
             style="quant_daily",
             market="CN",
-            description="结合JEVDB公告语义信号与短周期价格动量的A股日频量化策略",
+            description="基于短周期价格动量的A股日频量化策略",
             params={"lookback": 2, "momentum_threshold": 0.002, "position_weight": 0.4},
             rules={
                 "buy": {"field": "momentum_return", "op": ">=", "value": 0.002},
@@ -1539,8 +1539,6 @@ def run_backtest(
     buy_rule = spec.rules.get("buy")
     never_trigger = buy_rule == {"const": False}
 
-    first_day_avg = sum(bars_by_date[sorted_dates[0]][s]["close"] for s in bars_by_date[sorted_dates[0]]) / len(bars_by_date[sorted_dates[0]])
-
     for idx, d_str in enumerate(sorted_dates):
         day_bars = bars_by_date[d_str]
         if not never_trigger:
@@ -1584,12 +1582,9 @@ def run_backtest(
         eq = round(cash + mv, 2)
         peak = max(peak, eq)
         dd = round((peak - eq) / peak if peak > 0 else 0.0, 8)
-        cur_avg = sum(day_bars[s]["close"] for s in day_bars) / len(day_bars)
-        bench_eq = round(initial_capital * (cur_avg / first_day_avg), 2)
         equity_curve.append({
             "date": d_str,
             "equity": eq,
-            "benchmark_equity": bench_eq,
             "drawdown": dd,
             "cash": round(cash, 2),
             "market_value": round(mv, 2),
@@ -2432,7 +2427,7 @@ class ContractWebServer:
                 elif parsed.path == "/api/quant/compare":
                     try:
                         res = compare_strategies(
-                            strategy_ids=body.get("strategy_ids", ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"]),
+                            strategy_ids=body.get("strategy_ids", ["value_quality_margin_of_safety", "cn_daily_price_momentum"]),
                             symbols=body.get("symbols", ["000858", "601318"]),
                             start_date=body.get("start_date", "2025-04-24"),
                             end_date=body.get("end_date", "2025-05-15"),
@@ -2644,7 +2639,7 @@ def run_contract_cli(argv: list[str], db_path: Path, ledger_db_path: Path, strat
     p_ing.add_argument("--days", type=int, default=5)
 
     p_bt = sub.add_parser("backtest")
-    p_bt.add_argument("--strategy-id", default="cn_daily_momentum_sentiment")
+    p_bt.add_argument("--strategy-id", default="cn_daily_price_momentum")
     p_bt.add_argument("--symbols", default="000858,601318")
     p_bt.add_argument("--start-date", default="2025-04-24")
     p_bt.add_argument("--end-date", default="2025-05-15")

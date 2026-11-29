@@ -24,6 +24,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from stock_research.api.app import create_app
+from stock_research.quant.ledger import PaperAccountService
 from stock_research.storage.schema import db_session
 
 api_module = importlib.import_module("stock_research.api.app")
@@ -239,6 +240,48 @@ def test_market_bars_fills_requested_count_when_enabled(
         assert name_calls == [symbol]
 
 
+@pytest.mark.parametrize(("market", "symbol", "collector", "kind"), [
+    ("CN", "600519", "ingest_a_share_stock", "a_share_stock"),
+    ("US", "AAPL", "ingest_us_stock", "us_stock"),
+])
+def test_market_date_range_filters_and_fetches_inclusive_dates(
+    isolated_api_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+    market: str, symbol: str, collector: str, kind: str,
+) -> None:
+    calls = []
+
+    def ingest(**kwargs: Any) -> dict[str, int]:
+        calls.append(kwargs)
+        with db_session(kwargs["db_path"]) as con:
+            con.executemany(
+                "INSERT OR IGNORE INTO market_bars VALUES (?, ?, ?, 10, 12, 9, 11, 100, 1100, 'test')",
+                [(symbol, market, date(2025, 5, day)) for day in range(12, 17)],
+            )
+        return {"bars": 5}
+
+    monkeypatch.setattr(api_module, collector, ingest)
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.execute("INSERT INTO assets (symbol, market, name) VALUES (?, ?, '示例股票')", [symbol, market])
+        con.execute("INSERT INTO market_bars VALUES (?, ?, '2025-05-14', 10, 12, 9, 11, 100, 1100, 'test')", [symbol, market])
+    interval = {"start_date": "2025-05-13", "end_date": "2025-05-15"}
+    params = {"symbol": symbol, "market": market, **interval}
+    with TestClient(create_app()) as client:
+        cached = client.get("/api/market/bars", params=params).raise_for_status().json()
+        assert [bar["date"] for bar in cached["bars"]] == ["2025-05-14"]
+        assert not calls
+        for _ in range(2):
+            fetched = client.get("/api/market/bars", params={**params, "days": 1, "fetch_missing": True}).raise_for_status().json()
+            assert [bar["date"] for bar in fetched["bars"]] == ["2025-05-13", "2025-05-14", "2025-05-15"]
+        assert len(calls) == 1
+        assert {key: calls[0][key] for key in interval} == interval
+        manual = client.post("/api/market/ingest", json={"kind": kind, "symbol": symbol, **interval})
+        assert manual.status_code == 200, manual.text
+        assert {key: calls[1][key] for key in interval} == {key: date.fromisoformat(value) for key, value in interval.items()}
+        reversed_range = {"start_date": interval["end_date"], "end_date": interval["start_date"]}
+        assert client.get("/api/market/bars", params={**params, **reversed_range}).status_code == 422
+        assert client.post("/api/market/ingest", json={"kind": kind, "symbol": symbol, "start_date": interval["start_date"]}).status_code == 422
+
+
 def test_sector_query_suggests_candidates_without_combining_boards(isolated_api_env: dict[str, Path]) -> None:
     with TestClient(create_app()) as client:
         with db_session(isolated_api_env["db_path"]) as con:
@@ -308,19 +351,26 @@ def test_stock_ingest_analyzes_news_and_reuses_results(
     def post(url: str, **kwargs: Any) -> httpx.Response:
         requests.append(url)
         assert kwargs["headers"]["Authorization"] == "Bearer test-news-key"
+        assert kwargs["timeout"].read == 90
+        assert kwargs["timeout"].connect == 5
         payload = kwargs["json"]
         assert payload["model"] == "vendor/news-model"
         context = json.loads(payload["messages"][1]["content"])
         assert context["symbol"] == symbol and context["market"] == market
         assert len(context["items"]) == len(labels)
+        assert [item["id"] for item in context["items"]] == list(range(len(labels)))
+        answers = list(labels.values())
+        if market == "CN":
+            answers = [{"id": i, "sentiment": answers[i]} for i in reversed(range(len(answers)))]
         return httpx.Response(200, request=httpx.Request("POST", url), json={
-            "choices": [{"message": {"content": json.dumps({"answers": list(labels.values())})}}],
+            "choices": [{"message": {"content": json.dumps({"answers": answers})}}],
         })
 
     monkeypatch.setattr(api_module, collector, ingest)
     monkeypatch.setattr("stock_research.storage.news_sentiment.httpx.post", post)
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://server.example/v1")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-server-key")
+    monkeypatch.setenv("JEVDB_LLM_TIMEOUT", "90")
     body = {"kind": kind, "symbol": symbol, "analyze_news": True}
     connection = {"base_url": "https://custom.example/v1/", "model": "vendor/news-model"}
     with TestClient(create_app()) as client:
@@ -336,6 +386,226 @@ def test_stock_ingest_analyzes_news_and_reuses_results(
         news = client.get("/api/market/news", params={"symbol": symbol, "market": market}).json()["news"]
         assert {item["event_id"]: item["sentiment"] for item in news} == labels
         assert all(item["sentiment_source"] == "model" and item["sentiment_label"] is None for item in news)
+
+
+def test_quant_batches_news_once_and_uses_only_news_available_at_close(
+    isolated_api_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    symbols = ["600001", "600002"]
+    strategy_id = "cn_daily_momentum_sentiment"
+    payload = {
+        "symbols": symbols, "start_date": "2025-06-02", "end_date": "2025-06-05", "analyze_news": True,
+    }
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.executemany(
+            """INSERT INTO market_bars (symbol, market, trade_date, open, high, low, close, volume, source)
+            VALUES (?, 'CN', ?, 10, 11, 9, 10, 1000000, 'test')""",
+            [(symbol, f"2025-06-0{day}") for symbol in symbols for day in range(2, 6)],
+        )
+        con.executemany(
+            """INSERT INTO news_events (event_id, market, symbol, published_at, title, summary)
+            VALUES (?, ?, ?, ?, ?, '')""",
+            [
+                ("cached", "CN", "600001", "2025-05-31T13:00:00", "cached article"),
+                ("afternoon", "CN", "600002", "2025-06-02T14:00:00", "公司亏损"),
+                ("after-close", "CN", "600001", "2025-06-02T16:00:00", "利润下滑"),
+                ("later", "CN", "600002", "2025-06-04T14:00:00", "later negative article"),
+                ("future", "CN", "600001", "2025-06-06T14:00:00", "outside requested dates"),
+                ("other-market", "US", "600001", "2025-06-02T14:00:00", "outside requested market"),
+                ("other-symbol", "CN", "600003", "2025-06-02T14:00:00", "outside requested symbols"),
+            ],
+        )
+        con.execute(
+            """INSERT INTO news_sentiment_analysis VALUES ('cached', 'CN', '600001', 'cached article', '', 'negative')"""
+        )
+        con.execute("UPDATE news_events SET sentiment_label = 'positive' WHERE event_id = 'afternoon'")
+
+    calls = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        calls.append(url)
+        assert kwargs["headers"]["Authorization"] == "Bearer fixture-key"
+        context = json.loads(kwargs["json"]["messages"][1]["content"])
+        assert context["market"] == "CN"
+        assert [(item["symbol"], item["title"]) for item in context["items"]] == [
+            ("600002", "公司亏损"), ("600001", "利润下滑"), ("600002", "later negative article"),
+        ]
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"message": {"content": json.dumps({"answers": ["positive", "positive", "negative"]})}}],
+        })
+
+    monkeypatch.setattr("stock_research.storage.news_sentiment.httpx.post", post)
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://model.example/v1")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-key")
+    with TestClient(create_app()) as client:
+        no_model = client.post("/api/quant/backtest", json={**payload, "strategy_id": strategy_id, "analyze_news": False})
+        assert no_model.status_code == 200 and "news_analysis" not in no_model.json()
+        assert not no_model.json()["trades"]
+        assert no_model.json()["assumptions"]["model_news_coverage"] == {"days_with_labels": 1, "days_checked": 6}
+
+        compared = client.post(
+            "/api/quant/compare", json={**payload, "strategy_ids": [strategy_id, "cn_mean_reversion_daily"]},
+        )
+        assert compared.status_code == 200, compared.text
+        assert compared.json()["news_analysis"] == {
+            "status": "complete", "total": 4, "analyzed": 3, "insufficient": 0, "cached": 1, "excluded": 0,
+        }
+        result = compared.json()["results"][strategy_id]
+        buys = {
+            trade["symbol"]: trade["date"] for trade in result["trades"]
+            if trade["status"] == "FILLED" and trade["side"] == "BUY"
+        }
+        assert buys == {"600001": "2025-06-04", "600002": "2025-06-03"}
+
+        cached = client.post("/api/quant/backtest", json={**payload, "strategy_id": strategy_id})
+        assert cached.status_code == 200, cached.text
+        assert cached.json()["news_analysis"] == {"status": "complete", "total": 4, "analyzed": 0, "cached": 4, "excluded": 0}
+        assert cached.json()["reproducibility_hash"] == result["reproducibility_hash"]
+        assert calls == ["https://model.example/v1/chat/completions"]
+
+
+def test_quant_news_requires_a_model_and_limits_a_run_to_one_batch(
+    isolated_api_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("stock_research.storage.news_sentiment.fetch_historical_cn_news", lambda *_: ([], False))
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.executemany(
+            """INSERT INTO news_events (event_id, market, symbol, published_at, title)
+            VALUES (?, 'CN', '000858', '2025-04-24T12:00:00', '无关键词的消息')""",
+            [(f"batch-{idx:02}",) for idx in range(22)],
+        )
+        con.execute("""INSERT INTO news_events (event_id, market, symbol, published_at, title)
+            VALUES ('out-of-window', 'CN', '601318', '2025-06-01T12:00:00', '区间外的新闻')""")
+
+    payload = {
+        "strategy_id": "cn_daily_momentum_sentiment", "symbols": ["000858"],
+        "start_date": "2025-04-24", "end_date": "2025-05-15", "analyze_news": True,
+    }
+    calls = []
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        context = json.loads(kwargs["json"]["messages"][1]["content"])
+        calls.append(len(context["items"]))
+        if len(calls) == 1:
+            return httpx.Response(503, request=httpx.Request("POST", url))
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"message": {"content": json.dumps({"answers": ["insufficient"] + ["neutral"] * 19})}}],
+        })
+
+    monkeypatch.setattr("stock_research.storage.news_sentiment.httpx.post", post)
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://model.example/v1")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with TestClient(create_app()) as client:
+        missing = client.post("/api/quant/backtest", json=payload)
+        assert missing.status_code == 422
+        assert "配置模型连接和 API Key" in missing.json()["detail"]
+        price_id = "cn_daily_price_momentum"
+        comparison = {**payload, "strategy_ids": [price_id, payload["strategy_id"]]}
+        price_only = client.post("/api/quant/backtest", json={**payload, "strategy_id": price_id}).raise_for_status().json()
+        assert price_only["metrics"]["total_trades"] > 0 and "news_analysis" not in price_only
+        partial = client.post("/api/quant/compare", json=comparison).raise_for_status().json()
+        assert partial["strategy_ids"] == [price_id]
+        assert "配置模型连接和 API Key" in partial["skipped_strategies"][payload["strategy_id"]]
+        assert not calls
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-key")
+        no_news = client.post("/api/quant/backtest", json={
+            **payload, "symbols": ["601318"], "end_date": "2025-04-25",
+        })
+        assert no_news.status_code == 422
+        assert "已按所选股票和回测日期搜索" in no_news.json()["detail"]
+        assert no_news.json()["news_items"] == []
+        assert not calls
+        unavailable = client.post("/api/quant/compare", json=comparison).raise_for_status().json()
+        assert unavailable["news_analysis"]["status"] == "unavailable"
+        assert unavailable["news_analysis"]["excluded"] == 23
+        assert unavailable["strategy_ids"] == [price_id]
+        assert all(row["analysis_status"] == "pending" and row["sentiment"] is None for row in unavailable["news_items"])
+        analyzed = client.post("/api/quant/backtest", json=payload)
+        assert analyzed.status_code == 200, analyzed.text
+        assert analyzed.json()["news_analysis"] == {
+            "status": "complete", "total": 23, "analyzed": 20, "insufficient": 1, "cached": 0, "excluded": 4,
+        }
+        coverage = analyzed.json()["assumptions"]["model_news_coverage"]
+        assert 0 < coverage["days_with_labels"] < coverage["days_checked"]
+        assert calls == [20, 20]
+
+
+def test_quant_collects_and_reuses_historical_news_for_missing_symbol(
+    isolated_api_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    symbol = "600938"
+    strategy = "cn_daily_momentum_sentiment"
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.executemany(
+            """INSERT INTO market_bars (symbol, market, trade_date, open, high, low, close, volume, source)
+            VALUES (?, 'CN', ?, 10, 11, 9, 10, 1000000, 'test')""",
+            [(symbol, f"2025-06-0{day}") for day in range(2, 6)],
+        )
+        con.execute("""INSERT INTO news_events (event_id, market, symbol, published_at, title)
+            VALUES ('recent-news', 'CN', ?, '2025-11-11T12:00:00', '区间外的近期新闻')""", [symbol])
+
+    searches = []
+    model_batches = []
+
+    def lookup(code: str) -> str:
+        assert code == symbol
+        return "中国海油"
+
+    def search(query: str) -> list[dict[str, str]]:
+        searches.append(query)
+        return [
+            {"title": title, "url": f"https://example.com/{idx}", "published_at": stamp}
+            for idx, (title, stamp) in enumerate([
+                ("入选的历史新闻", "Tue, 03 Jun 2025 01:00:00 GMT"),
+                ("早于回测区间", "Sun, 01 Jun 2025 01:00:00 GMT"),
+                ("北京时间已超出区间", "Thu, 05 Jun 2025 16:01:00 GMT"),
+                ("最后一天收盘后", "Thu, 05 Jun 2025 09:00:00 GMT"),
+                ("缺少发布时间", ""),
+            ])
+        ]
+
+    def post(url: str, **kwargs: Any) -> httpx.Response:
+        context = json.loads(kwargs["json"]["messages"][1]["content"])
+        model_batches.append([(item["symbol"], item["title"]) for item in context["items"]])
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"message": {"content": '{"answers":["positive"]}'}}],
+        })
+
+    monkeypatch.setattr("stock_research.storage.ingest.historical_news_cn.lookup_cn_stock_name", lookup)
+    monkeypatch.setattr("stock_research.storage.ingest.historical_news_cn._google_news", search)
+    monkeypatch.setattr("stock_research.storage.news_sentiment.httpx.post", post)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-key")
+    payload = {
+        "symbols": [f"{symbol}.SH"], "start_date": "2025-06-02", "end_date": "2025-06-05", "analyze_news": True,
+    }
+    with TestClient(create_app()) as client:
+        compared = client.post("/api/quant/compare", json={**payload, "strategy_ids": [strategy]})
+        assert compared.status_code == 200, compared.text
+        data = compared.json()
+        assert (data["start_date"], data["end_date"]) == (payload["start_date"], payload["end_date"])
+        assert data["news_analysis"] == {
+            "status": "complete", "analyzed": 1, "insufficient": 0, "total": 1, "cached": 0, "excluded": 0,
+            "fetched": 2, "fetch_errors": 0,
+        }
+        assert data["results"][strategy]["assumptions"]["model_news_coverage"] == {
+            "days_with_labels": 2, "days_checked": 3,
+        }
+        after_close, analyzed = data["news_items"]
+        assert after_close["title"] == "最后一天收盘后"
+        assert after_close["analysis_status"] == "outside_window"
+        assert after_close["sentiment"] is None and after_close["fetched"] is True
+        assert analyzed["title"] == "入选的历史新闻"
+        assert analyzed["published_at"] == "2025-06-03 09:00:00"
+        assert analyzed["url"] == "https://example.com/0"
+        assert analyzed["symbol"] == symbol and analyzed["fetched"] is True
+        assert analyzed["analysis_status"] == "analyzed" and analyzed["sentiment"] == "positive"
+        cached = client.post("/api/quant/backtest", json={**payload, "strategy_id": strategy}).raise_for_status().json()
+        assert cached["news_analysis"]["cached"] == 1
+        assert cached["news_analysis"]["analyzed"] == 0
+        assert cached["news_items"][1]["analysis_status"] == "cached"
+        assert cached["news_items"][1]["fetched"] is False
+    assert searches == ['"中国海油" after:2025-06-01 before:2025-06-07']
+    assert model_batches == [[(symbol, "入选的历史新闻")]]
 
 
 def test_market_ingest_dispatch_and_validation(
@@ -420,7 +690,7 @@ def test_quant_strategies_backtest_compare_and_risk(
         r_list = client.get("/api/quant/strategies")
         assert r_list.status_code == 200
         ids = {s["strategy_id"] for s in r_list.json()["strategies"]}
-        assert {"value_quality_margin_of_safety", "cn_daily_momentum_sentiment"}.issubset(ids)
+        assert {"value_quality_margin_of_safety", "cn_daily_price_momentum", "cn_daily_momentum_sentiment"}.issubset(ids)
 
         new_strat = {
             "strategy_id": "m4_test_mom",
@@ -467,7 +737,7 @@ def test_quant_strategies_backtest_compare_and_risk(
         # NaN / Infinity JSON payloads must return 422 cleanly (never 500)
         r_nan_bt = client.post(
             "/api/quant/backtest",
-            content=b'{"strategy_id":"cn_daily_momentum_sentiment","symbols":["000858"],"start_date":"2025-04-24","end_date":"2025-05-15","initial_capital":NaN}',
+            content=b'{"strategy_id":"cn_daily_price_momentum","symbols":["000858"],"start_date":"2025-04-24","end_date":"2025-05-15","initial_capital":NaN}',
             headers={"Content-Type": "application/json"},
         )
         assert r_nan_bt.status_code == 422
@@ -490,7 +760,7 @@ def test_quant_strategies_backtest_compare_and_risk(
 
         # Deterministic backtest
         bt_payload = {
-            "strategy_id": "cn_daily_momentum_sentiment",
+            "strategy_id": "cn_daily_price_momentum",
             "symbols": ["000858", "601318"],
             "start_date": "2025-04-24",
             "end_date": "2025-05-15",
@@ -605,7 +875,7 @@ def test_baseline_seeded_even_when_dynamic_bars_exist(
         r_cmp = client.post(
             "/api/quant/compare",
             json={
-                "strategy_ids": ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"],
+                "strategy_ids": ["value_quality_margin_of_safety", "cn_daily_price_momentum"],
                 "symbols": ["000858", "601318"],
                 "start_date": "2025-04-24",
                 "end_date": "2025-05-15",
@@ -622,12 +892,23 @@ def test_baseline_seeded_even_when_dynamic_bars_exist(
 # ---------------------------------------------------------------------------
 
 
+def _seed_paper_bars(db_path: Path) -> None:
+    with db_session(db_path) as con:
+        con.execute(
+            """INSERT INTO market_bars VALUES
+            ('000858', 'CN', DATE '2025-05-14', 130.11, 131.66, 129.90, 130.85, 12000, 1570200, 'akshare_tx'),
+            ('000858', 'CN', DATE '2025-05-15', 132.00, 133.50, 131.00, 132.50, 12000, 1590000, 'akshare_tx')
+            """
+        )
+
+
 def test_paper_trading_lifecycle_t1_and_validation(
     isolated_api_env: dict[str, Path],
 ) -> None:
+    _seed_paper_bars(isolated_api_env["db_path"])
     app = create_app()
     with TestClient(app) as client:
-        r_reset = client.post("/api/paper/reset", json={"initial_capital": 100000.0})
+        r_reset = client.post("/api/paper/reset", json={"initial_capital": 100000.0, "initial_date": "2025-05-14"})
         assert r_reset.status_code == 200
         d1 = r_reset.json()["current_date"]
         d2 = (date.fromisoformat(d1) + timedelta(days=1)).isoformat()
@@ -698,6 +979,125 @@ def test_paper_trading_lifecycle_t1_and_validation(
         assert len(acc_final["orders"]) >= 4
         assert len(acc_final["fills"]) == 2
         assert len(acc_final["equity_history"]) >= 2
+
+
+def test_paper_dates_reject_future_sessions_and_missing_real_bars(isolated_api_env: dict[str, Path]) -> None:
+    _seed_paper_bars(isolated_api_env["db_path"])
+    with TestClient(create_app()) as client:
+        def reset(day: str):
+            return client.post("/api/paper/reset", json={"initial_date": day})
+
+        def advance(day: str):
+            return client.post("/api/paper/advance-day", json={"new_date": day, "mark_prices": {"000858": 999}})
+
+        def buy(**overrides: Any):
+            return client.post("/api/paper/order", json={"symbol": "000858", "side": "BUY", "quantity": 100, **overrides})
+
+        assert reset("2025-05-13").status_code == 422  # Only bundled example data.
+        assert reset("2025-05-14").status_code == 200
+        account = client.get("/api/paper/account").json()
+        future = (date.fromisoformat(account["market_today"]["CN"]) + timedelta(days=1)).isoformat()
+        assert reset(future).status_code == advance(future).status_code == 422
+        future_order = buy(trade_date=future).json()
+        assert future_order["reject_code"] == "invalid_trade_date"
+        assert buy(trade_date="2025-05-15").json()["reject_code"] == "invalid_trade_date"
+
+        # The database supplies the account-date bar even without trade_date in the request.
+        filled = buy(reference_bar={"open": 999, "close": 999}).json()
+        assert filled["accepted"] and filled["reference_price"] == pytest.approx(130.11)
+        assert advance("2025-05-16").status_code == 422  # Trading session with no real bar for the holding.
+        weekend = advance("2025-05-17")
+        assert weekend.status_code == 422 and "2025-05-19" in weekend.json()["detail"]
+        assert client.get("/api/paper/account").json()["current_date"] == "2025-05-14"
+
+        marked = advance("2025-05-15").json()
+        assert marked["positions"][0]["mark_price"] == pytest.approx(132.50)
+        assert marked["positions"][0]["sellable_qty"] == 100
+        missing = buy(symbol="601318", order_type="limit", limit_price=100).json()
+        assert missing["reject_code"] == "missing_reference_price"
+        assert client.post("/api/paper/reset").json()["current_date"] == "2025-05-15"
+
+
+def test_paper_skips_holidays_and_waits_for_shared_sessions(
+    isolated_api_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.execute("""INSERT INTO market_bars VALUES
+            ('000858', 'CN', DATE '2025-05-06', 120, 122, 119, 121, 12000, 1452000, 'akshare_tx'),
+            ('000858', 'CN', DATE '2025-07-03', 125, 127, 124, 126, 12000, 1512000, 'akshare_tx'),
+            ('000858', 'CN', DATE '2025-07-07', 126, 128, 125, 127, 12000, 1524000, 'akshare_tx'),
+            ('AAPL', 'US', DATE '2025-07-03', 200, 202, 199, 201, 12000, 2412000, 'yfinance'),
+            ('AAPL', 'US', DATE '2025-07-07', 201, 203, 200, 202, 12000, 2424000, 'yfinance')
+        """)
+    today = "2025-07-04"
+    monkeypatch.setattr(api_module, "paper_today", lambda market: today)
+    with TestClient(create_app()) as client:
+        reset = client.post("/api/paper/reset", json={"initial_date": "2025-05-01"})
+        assert reset.status_code == 200 and reset.json()["current_date"] == "2025-05-06"
+        assert client.post("/api/paper/reset", json={"initial_date": "2025-07-03"}).status_code == 200
+        for symbol, market, quantity in (("000858", "CN", 100), ("AAPL", "US", 1)):
+            order = client.post("/api/paper/order", json={"symbol": symbol, "market": market, "side": "BUY", "quantity": quantity})
+            assert order.status_code == 200 and order.json()["accepted"]
+
+        def advance():
+            return client.post("/api/paper/advance-day", json={"new_date": "2025-07-04"})
+
+        assert advance().status_code == 422
+        account = client.get("/api/paper/account").json()
+        assert account["current_date"] == "2025-07-03"
+        assert account["next_trade_dates"] == {"CN": None, "US": None}
+        def calendar(purpose: str, month: str = "2025-07-01") -> list[str]:
+            response = client.get("/api/paper/trading-dates", params={"month": month, "market": "CN", "purpose": purpose})
+            assert response.status_code == 200, response.text
+            return response.json()["dates"]
+
+        assert "2025-07-04" in calendar("reset")
+        assert "2025-05-01" not in calendar("reset", "2025-05-01")
+        assert calendar("advance") == []
+
+        today = "2025-07-07"
+        assert client.get("/api/paper/account").json()["next_trade_dates"] == {"CN": today, "US": today}
+        assert calendar("advance") == [today]
+        advanced = advance()
+        assert advanced.status_code == 200, advanced.text
+        assert advanced.json()["current_date"] == today
+        assert {position["symbol"]: position["mark_price"] for position in advanced.json()["positions"]} == {
+            "000858": 127, "AAPL": 202,
+        }
+
+
+def test_paper_fee_settings_persist_and_apply_to_new_fills(isolated_api_env: dict[str, Path]) -> None:
+    _seed_paper_bars(isolated_api_env["db_path"])
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.execute("""INSERT INTO market_bars VALUES
+            ('AAPL', 'US', DATE '2025-05-15', 200, 202, 199, 201, 12000, 2412000, 'yfinance')
+        """)
+    with TestClient(create_app()) as client:
+        assert client.post("/api/paper/reset", json={"initial_date": "2025-05-14"}).status_code == 200
+        order = {"symbol": "000858", "side": "BUY", "quantity": 100}
+        original = client.post("/api/paper/order", json=order).json()
+        assert original["accepted"] and original["commission"] == 5
+        updates = {
+            "cn_min_commission": 12, "cn_transfer_rate": 0.001, "cn_stamp_duty_rate": 0.002, "slippage_bps": 0,
+            "us_commission_rate": 0.001, "us_per_share_fee": 0.10, "us_min_commission": 0.50,
+        }
+        saved = client.patch("/api/paper/fees", json=updates)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["cn_commission_rate"] == 0.0003
+        for invalid in ({"cn_min_commission": -1}, {"cn_transfer_rate": True}, {"slippage_bps": 10000}, {"unknown": 1}):
+            assert client.patch("/api/paper/fees", json=invalid).status_code == 422
+
+        account = client.get("/api/paper/account").json()
+        assert account["fee_settings"] == saved.json()
+        assert account["fills"][0]["commission"] == 5
+        assert client.post("/api/paper/advance-day", json={"new_date": "2025-05-15"}).status_code == 200
+        sale = client.post("/api/paper/order", json={**order, "side": "SELL"}).json()
+        assert sale["accepted"] and sale["fill_price"] == sale["reference_price"] == 132
+        assert (sale["commission"], sale["transfer_fee"], sale["stamp_duty"]) == (12, 13.20, 26.40)
+        us_fill = client.post("/api/paper/order", json={"symbol": "AAPL", "market": "US", "side": "BUY", "quantity": 3}).json()
+        assert us_fill["accepted"] and us_fill["commission"] == 0.90
+        reset = client.post("/api/paper/reset").json()
+        assert reset["fee_settings"] == saved.json()
 
 
 # ---------------------------------------------------------------------------
@@ -829,7 +1229,7 @@ def test_concurrent_requests_no_duckdb_lock_conflict(
                 return client.post(
                     "/api/quant/backtest",
                     json={
-                        "strategy_id": "cn_daily_momentum_sentiment",
+                        "strategy_id": "cn_daily_price_momentum",
                         "symbols": ["000858", "601318"],
                         "start_date": "2025-04-24",
                         "end_date": "2025-05-15",
@@ -853,6 +1253,7 @@ def test_playwright_ui_all_views_validation_sse_and_reload_persistence(
 ) -> None:
     dist_index = Path(__file__).resolve().parents[1] / "web" / "dist" / "index.html"
     assert dist_index.is_file(), f"Built frontend missing at {dist_index}"
+    _seed_paper_bars(isolated_api_env["db_path"])
 
     def _fake_agent(
         prompt: str,
@@ -1137,6 +1538,13 @@ def test_playwright_paper_trading_ui_order_validation_t1_and_reload(
 ) -> None:
     dist_index = Path(__file__).resolve().parents[1] / "web" / "dist" / "index.html"
     assert dist_index.is_file(), f"Built frontend missing at {dist_index}"
+    _seed_paper_bars(isolated_api_env["db_path"])
+    with db_session(isolated_api_env["db_path"]) as con:
+        con.execute("""INSERT INTO market_bars VALUES
+            ('000858', 'CN', DATE '2025-05-16', 132, 133, 131, 132.50, 12000, 1590000, 'akshare_tx'),
+            ('000858', 'CN', DATE '2025-05-19', 133, 134, 132, 133.50, 12000, 1602000, 'akshare_tx')
+        """)
+    PaperAccountService(isolated_api_env["ledger_path"], initial_date="2025-05-16")
 
     port = _free_port()
     app = create_app()
@@ -1183,6 +1591,15 @@ with sync_playwright() as p:
     page.locator("[data-tab='paper']").click()
 
     paper_sec = page.locator("#section-paper")
+    paper_sec.get_by_text("交易规则与费用", exact=True).click()
+    min_commission = paper_sec.get_by_label("A 股最低佣金（元）")
+    min_commission.fill("12")
+    paper_sec.get_by_role("button", name="保存费用设置").click()
+    paper_sec.get_by_text("费用设置已保存", exact=False).wait_for()
+    page.reload(wait_until="networkidle")
+    paper_sec.get_by_text("交易规则与费用", exact=True).click()
+    assert min_commission.input_value() == "12"
+    paper_sec.get_by_text("交易规则与费用", exact=True).click()
     qty_input = paper_sec.locator("input[aria-label='下单数量']")
     qty_input.wait_for(state="visible", timeout=15000)
 
@@ -1202,6 +1619,7 @@ with sync_playwright() as p:
     paper_sec.locator("button:has-text('提交模拟订单')").click()
     paper_sec.locator(".ok-banner").wait_for(state="visible", timeout=15000)
     ok_100 = paper_sec.locator(".ok-banner").inner_text().strip()
+    assert "佣金 12" in ok_100
     page.wait_for_function(
         "() => { const el = document.querySelector('[data-testid=\"paper-holdings\"]'); return el && el.innerText.includes('000858'); }",
         timeout=15000,
@@ -1215,8 +1633,21 @@ with sync_playwright() as p:
     err_t1 = paper_sec.locator(".err").inner_text().strip()
 
     # 5. Advance trading day and reload page to verify persistence (quantity=100, sellable_qty=100)
-    paper_sec.locator("button:has-text('推进下一交易日')").click()
-    paper_sec.locator(".ok-banner").wait_for(state="visible", timeout=15000)
+    advance_picker = paper_sec.get_by_role("button", name="目标交易日：2025-05-19")
+    advance_button = paper_sec.get_by_role("button", name="推进下一交易日")
+    advance_picker.click()
+    advance_calendar = paper_sec.get_by_role("group", name="目标交易日日历")
+    from playwright.sync_api import expect
+    advance_calendar.get_by_role("button", name="下个月").click()
+    expect(advance_calendar.get_by_label("日历月份")).to_have_value("2025-06")
+    advance_calendar.get_by_role("button", name="上个月").click()
+    expect(advance_calendar.get_by_label("日历月份")).to_have_value("2025-05")
+    expect(advance_calendar.get_by_role("button", name="2025-05-19")).to_be_enabled()
+    expect(advance_calendar.get_by_role("button", name="2025-05-17")).to_be_disabled()
+    expect(advance_calendar.get_by_role("button", name="2025-05-16")).to_be_disabled()
+    advance_calendar.get_by_role("button", name="2025-05-19").click()
+    advance_button.click()
+    paper_sec.get_by_text("交易日已推进至 2025-05-19。", exact=True).wait_for()
     page.wait_for_function(
         "() => Array.from(document.querySelectorAll('[data-testid=\"paper-holdings\"] tbody tr')).some(tr => { const c = Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim()); return c[0] === '000858' && c[2] === '100' && c[3] === '100'; })",
         timeout=15000,
@@ -1230,6 +1661,47 @@ with sync_playwright() as p:
     persisted_row = page.evaluate(
         "() => { const tr = Array.from(document.querySelectorAll('[data-testid=\"paper-holdings\"] tbody tr')).find(r => r.querySelector('td') && r.querySelector('td').innerText.trim() === '000858'); return tr ? Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim()) : null; }"
     )
+    paper_sec.get_by_role("button", name="重置账户", exact=True).click()
+    reset_dialog = paper_sec.get_by_role("dialog")
+    reset_dialog.get_by_role("button", name="起始交易日", exact=True).click()
+    reset_calendar = reset_dialog.get_by_role("group", name="起始交易日日历")
+    expect(reset_calendar.get_by_role("button", name="2025-05-16")).to_be_enabled()
+    expect(reset_calendar.get_by_role("button", name="2025-05-17")).to_be_disabled()
+    reset_calendar.get_by_role("button", name="2025-05-16").click()
+    expect(reset_dialog.get_by_role("button", name="起始交易日：2025-05-16")).to_be_visible()
+    reset_dialog.get_by_role("button", name="取消", exact=True).click()
+
+    def limit_to_same_month(route):
+        response = route.fetch()
+        account = response.json()
+        account["market_today"] = {"CN": "2025-05-30", "US": "2025-05-30"}
+        route.fulfill(response=response, json=account)
+
+    page.route("**/api/paper/account", limit_to_same_month)
+    page.reload(wait_until="networkidle")
+    paper_sec.get_by_role("button", name="目标交易日：2025-05-20").click()
+    expect(advance_calendar.get_by_text("2025 年 5 月", exact=True)).to_be_visible()
+    expect(advance_calendar.get_by_label("日历月份")).to_have_count(0)
+    expect(paper_sec.get_by_text("可推进范围为 2025-05-20 至 2025-05-30", exact=False)).to_be_visible()
+
+    paper_sec.get_by_role("button", name="重置账户", exact=True).click()
+    reset_capital = reset_dialog.get_by_label("初始资金（元）")
+    confirm_reset = reset_dialog.get_by_role("button", name="确认重置")
+    expect(reset_capital).to_have_value("100000")
+    for invalid_capital in ("0", "1.001"):
+        reset_capital.fill(invalid_capital)
+        expect(confirm_reset).to_be_disabled()
+    reset_capital.fill("250000.50")
+    confirm_reset.click()
+    expect(paper_sec.get_by_text("初始资金为 ¥250,000.50", exact=False)).to_be_visible()
+    page.reload(wait_until="networkidle")
+    total_assets = paper_sec.locator(".kpi-card").filter(has_text="账户总资产")
+    expect(total_assets.get_by_text("¥250,000.50", exact=True)).to_be_visible()
+    cash = paper_sec.locator(".kpi-card").filter(has_text="可用现金")
+    expect(cash.get_by_text("¥250,000.50", exact=True)).to_be_visible()
+    paper_sec.get_by_role("button", name="重置账户", exact=True).click()
+    expect(reset_capital).to_have_value("250000.5")
+    reset_dialog.get_by_role("button", name="取消", exact=True).click()
 
     browser.close()
 
@@ -1281,6 +1753,61 @@ print(json.dumps({
         shutil.rmtree(short_tmp)
 
 
+@pytest.mark.parametrize(("market", "symbols", "collector", "days"), [
+    ("CN", ["600519.SH", "600036"], "ingest_a_share_stock", ["2025-06-09", "2025-06-10", "2025-06-11"]),
+    ("US", ["AAPL", "MSFT"], "ingest_us_stock", ["2025-07-02", "2025-07-03"]),
+])
+def test_quant_short_window_fills_internal_gaps_and_discloses_skipped_symbols(
+    isolated_api_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+    market: str, symbols: list[str], collector: str, days: list[str],
+) -> None:
+    active = symbols[0].split(".")[0]
+    skipped = symbols[1]
+    calls = []
+
+    def add_bar(symbol: str, day: str) -> None:
+        with db_session(isolated_api_env["db_path"]) as con:
+            con.execute("INSERT INTO market_bars VALUES (?, ?, ?, 10, 11, 9, 10, 100000, 1000000, 'test')",
+                        [symbol, market, day])
+
+    start, end = days[0], days[-1] if market == "CN" else "2025-07-04"
+    missing_day = days[1]
+    add_bar(active, start)
+    if market == "CN":
+        add_bar(active, end)
+
+    def ingest(**kwargs: Any) -> dict[str, int]:
+        assert kwargs["start_date"] == start and kwargs["end_date"] == end
+        assert not kwargs["include_fundamentals"] and not kwargs["include_news"]
+        symbol = kwargs["symbol"]
+        calls.append(symbol)
+        if symbol == active:
+            add_bar(symbol, missing_day)
+        else:
+            add_bar(symbol, "2025-06-01")  # A provider returning warm-up only still leaves the stock unavailable.
+        return {"bars": 1}
+
+    monkeypatch.setattr(api_module, collector, ingest)
+    strategy = "cn_daily_price_momentum"
+    body = {"symbols": symbols, "market": market, "start_date": start, "end_date": end}
+    with TestClient(create_app()) as client:
+        local = client.post("/api/quant/compare", json={**body, "strategy_ids": [strategy]}).raise_for_status().json()
+        assert local["symbols"] == [active]
+        assert local["missing_bar_sessions"] == {active: 1}
+        assert local["skipped_symbols"] == [skipped]
+        assert not calls
+
+        auto = client.post("/api/quant/backtest", json={**body, "strategy_id": strategy, "auto_fetch": True}).raise_for_status().json()
+        assert [row["date"] for row in auto["equity_curve"]] == days
+        assert auto["symbols"] == [active]
+        assert auto["auto_fetched_symbols"] == [active]
+        assert auto["skipped_symbols"] == [skipped]
+        assert "missing_bar_sessions" not in auto
+        assert calls == [active, skipped]
+        nothing = client.post("/api/quant/backtest", json={**body, "symbols": [skipped], "strategy_id": strategy})
+        assert nothing.status_code == 422 and skipped in nothing.json()["detail"]
+
+
 def test_quant_custom_date_range_autofetch_and_risk_window(
     isolated_api_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -1318,7 +1845,7 @@ def test_quant_custom_date_range_autofetch_and_risk_window(
         r_base = client.post(
             "/api/quant/compare",
             json={
-                "strategy_ids": ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"],
+                "strategy_ids": ["value_quality_margin_of_safety", "cn_daily_price_momentum"],
                 "symbols": ["000858", "601318"],
                 "start_date": "2025-04-24",
                 "end_date": "2025-05-15",
@@ -1334,7 +1861,7 @@ def test_quant_custom_date_range_autofetch_and_risk_window(
         r_custom = client.post(
             "/api/quant/compare",
             json={
-                "strategy_ids": ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"],
+                "strategy_ids": ["value_quality_margin_of_safety", "cn_daily_price_momentum"],
                 "symbols": ["000858", "601318"],
                 "start_date": "2026-01-05",
                 "end_date": "2026-01-09",

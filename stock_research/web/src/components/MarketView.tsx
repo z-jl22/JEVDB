@@ -12,7 +12,6 @@ import {
   apiJson,
   formatNumber,
   formatPct,
-  isSafeHttpUrl,
   type EdgarFilingRow,
   type FundamentalRow,
   type MarketBar,
@@ -22,33 +21,42 @@ import {
   type SectorConstituent,
 } from "../api";
 import { chartTheme } from "../chartTheme";
+import NewsRow from "./NewsRow";
 
-const DEFAULT_KLINE_DAYS = 120;
-const MIN_KLINE_DAYS = 1;
-const MAX_KLINE_DAYS = 1000;
-const NEWS_SENTIMENT_LABELS = { positive: "正面", negative: "负面", neutral: "中性", insufficient: "信息不足" };
+type MarketDateRange = { start_date: string; end_date: string };
+type MarketQuery = MarketDateRange & { symbol: string; market: "CN" | "US"; sector: string };
 
-type MarketQuery = { symbol: string; market: "CN" | "US"; sector: string; days: number };
-
-const DEFAULT_MARKET_QUERY: MarketQuery = { symbol: "000858", market: "CN", sector: "电力", days: DEFAULT_KLINE_DAYS };
+const DEFAULT_MARKET_QUERY = { symbol: "000858", market: "CN", sector: "电力" } as const;
 const LAST_MARKET_QUERY_KEY = "jevdb.market.lastQuery";
+
+function recentMarketRange(days: number): MarketDateRange {
+  const end = new Date();
+  const start = new Date(end);
+  start.setDate(start.getDate() - (days - 1));
+  const toLocalDate = (day: Date) => [day.getFullYear(), day.getMonth() + 1, day.getDate()]
+    .map((part, index) => String(part).padStart(index === 0 ? 4 : 2, "0")).join("-");
+  return { start_date: toLocalDate(start), end_date: toLocalDate(end) };
+}
 
 function readLastMarketQuery(): MarketQuery {
   try {
-    const saved = JSON.parse(localStorage.getItem(LAST_MARKET_QUERY_KEY) ?? "null") as Partial<MarketQuery> | null;
+    const saved = JSON.parse(localStorage.getItem(LAST_MARKET_QUERY_KEY) ?? "null") as (Partial<MarketQuery> & { days?: number }) | null;
     if (
       typeof saved?.symbol === "string" && saved.symbol.trim() &&
       (saved.market === "CN" || saved.market === "US") &&
-      typeof saved.sector === "string" && saved.sector.trim() &&
-      typeof saved.days === "number" && Number.isInteger(saved.days) &&
-      saved.days >= MIN_KLINE_DAYS && saved.days <= MAX_KLINE_DAYS
+      typeof saved.sector === "string" && saved.sector.trim()
     ) {
-      return { symbol: saved.symbol.trim(), market: saved.market, sector: saved.sector.trim(), days: saved.days };
+      const { start_date, end_date, days } = saved;
+      const range = typeof start_date === "string" && typeof end_date === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(start_date) && /^\d{4}-\d{2}-\d{2}$/.test(end_date) && start_date <= end_date
+        ? { start_date, end_date }
+        : recentMarketRange(typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= 1000 ? days : 120);
+      return { symbol: saved.symbol.trim(), market: saved.market, sector: saved.sector.trim(), ...range };
     }
   } catch {
     // Restricted browser contexts may not expose local storage.
   }
-  return DEFAULT_MARKET_QUERY;
+  return { ...DEFAULT_MARKET_QUERY, ...recentMarketRange(120) };
 }
 
 function fetchSector(name: string, options?: RequestInit) {
@@ -64,14 +72,14 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
   const [market, setMarket] = useState(initialQuery.market);
   const [sectorName, setSectorName] = useState(initialQuery.sector);
   const [queriedSector, setQueriedSector] = useState(initialQuery.sector);
-  const [daysInput, setDaysInput] = useState(String(initialQuery.days));
-  const [queriedStock, setQueriedStock] = useState<{
-    symbol: string; inputSymbol: string; market: "CN" | "US"; days: number; name: string | null;
+  const [dateRange, setDateRange] = useState<MarketDateRange>({ start_date: initialQuery.start_date, end_date: initialQuery.end_date });
+  const [queriedStock, setQueriedStock] = useState<MarketDateRange & {
+    symbol: string; inputSymbol: string; market: "CN" | "US"; name: string | null;
   }>({
     symbol: initialQuery.symbol,
     inputSymbol: initialQuery.symbol,
     market: initialQuery.market,
-    days: initialQuery.days,
+    ...dateRange,
     name: null,
   });
 
@@ -95,7 +103,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
 
   const loadMarketData = useCallback(
     async (
-      { symbol: sym, market: mkt, sector: sec, days: lookback }: MarketQuery,
+      { symbol: sym, market: mkt, sector: sec, ...range }: MarketQuery,
       { fetchMissing = false, remember = false } = {},
     ) => {
       const cleanSym = sym.trim().toUpperCase();
@@ -110,9 +118,10 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
       const cleanSector = sec.trim() || DEFAULT_MARKET_QUERY.sector;
       setLoading(true);
       setErrorMsg("");
+      const barQuery = new URLSearchParams({ symbol: cleanSym, market: mkt, ...range, fetch_missing: String(fetchMissing) });
       const [barsRes, fundRes, newsRes, secRes] = await Promise.allSettled([
         apiJson<MarketBarsResponse>(
-          `/api/market/bars?symbol=${encodeURIComponent(cleanSym)}&market=${mkt}&days=${lookback}&fetch_missing=${fetchMissing}`,
+          `/api/market/bars?${barQuery}`,
           options,
         ),
         apiJson<{
@@ -130,7 +139,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
       ]);
       if (controller.signal.aborted) return;
       const marketBars = barsRes.status === "fulfilled" ? barsRes.value : null;
-      const stock = { symbol: marketBars?.symbol ?? cleanSym, inputSymbol: cleanSym, name: marketBars?.name ?? null, market: mkt, days: lookback };
+      const stock = { symbol: marketBars?.symbol ?? cleanSym, inputSymbol: cleanSym, name: marketBars?.name ?? null, market: mkt, ...range };
       setQueriedStock(stock);
       setBars(marketBars?.bars ?? []);
       setFundamentals(fundRes.status === "fulfilled" ? fundRes.value.fundamentals : []);
@@ -146,7 +155,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
         (newsRes.status === "fulfilled" && newsRes.value.news.length)
       );
       if (remember && hasStockData) {
-        const query: MarketQuery = { symbol: stock.symbol, market: mkt, sector: sector?.sector || cleanSector, days: lookback };
+        const query: MarketQuery = { symbol: stock.symbol, market: mkt, sector: sector?.sector || cleanSector, ...range };
         try {
           localStorage.setItem(LAST_MARKET_QUERY_KEY, JSON.stringify(query));
         } catch {
@@ -263,18 +272,21 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
     }
   }, [bars]);
 
-  const readDays = () => {
-    const count = daysInput === "" ? DEFAULT_KLINE_DAYS : Number(daysInput);
-    if (!Number.isInteger(count) || count < MIN_KLINE_DAYS || count > MAX_KLINE_DAYS) {
-      setErrorMsg(`K线天数请输入 ${MIN_KLINE_DAYS} 到 ${MAX_KLINE_DAYS} 之间的整数。`);
-      return null;
+  const validateDateRange = () => {
+    const { start_date, end_date } = dateRange;
+    if (!start_date || !end_date) {
+      setErrorMsg("请同时选择日线开始日期和结束日期。");
+      return false;
     }
-    return count;
+    if (start_date > end_date) {
+      setErrorMsg("日线开始日期不能晚于结束日期。");
+      return false;
+    }
+    return true;
   };
 
   const handleIngest = async (kind: "stock" | "sector") => {
-    const lookback = kind === "stock" ? readDays() : null;
-    if (kind === "stock" && lookback === null) return;
+    if (kind === "stock" && !validateDateRange()) return;
     setIngesting(kind);
     if (kind === "sector") {
       setSectorFeedback(null);
@@ -325,12 +337,17 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
             (missing ? `。本次有 ${missing} 只成分股的行情或 PE 未取全。` : ""),
           failed,
         });
-      } else if (lookback !== null) {
+      } else {
         const ingestKind = market === "US" ? "us_stock" : "a_share_stock";
         const res = await apiJson<{
           rows_written?: number;
           status?: string;
-          news_analysis?: { status: "complete" | "unconfigured" | "unavailable"; analyzed: number };
+          news_analysis?: {
+            status: "complete" | "unconfigured" | "unavailable";
+            analyzed: number;
+            reason?: "timeout" | "connection_timeout" | "provider_error" | "connection_error" | "invalid_response";
+            http_status?: number;
+          };
         }>(
           "/api/market/ingest",
           {
@@ -338,7 +355,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
             body: JSON.stringify({
               kind: ingestKind,
               symbol: symbol.trim().toUpperCase(),
-              days: lookback,
+              ...dateRange,
               analyze_news: true,
               news_connection: modelConnection,
             }),
@@ -347,14 +364,24 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
         const analysis = res.news_analysis;
         let analysisMessage = "";
         if (analysis?.status === "unconfigured") {
-          analysisMessage = "。请在投研工作台填写 API Key 后重新拉取，以启用新闻模型分析。";
+          analysisMessage = "。请在「设置」中填写模型 API Key 后重新拉取，以启用新闻模型分析。";
         } else if (analysis?.status === "unavailable") {
-          analysisMessage = "。新闻已保存，模型分析暂未完成，再次点击按需拉取个股以完成分析。";
+          const reasons = {
+            timeout: "等待模型响应超时，可在「设置 → 高级设置」中调整超时后重新拉取",
+            connection_timeout: "连接模型服务超时，请检查网络和「设置」中的模型服务地址",
+            provider_error: analysis.http_status
+              ? `模型服务返回 HTTP ${analysis.http_status}，请检查「设置」中的模型连接`
+              : "模型服务请求失败，请检查「设置」中的模型连接",
+            connection_error: "无法连接模型服务，请检查「设置」中的模型服务地址",
+            invalid_response: "模型返回的情绪标签格式无效",
+          };
+          const reason = analysis.reason && reasons[analysis.reason];
+          analysisMessage = `。新闻已保存，${reason || "模型分析暂未完成"}。`;
         } else if (analysis?.analyzed) {
           analysisMessage = `。已分析 ${analysis.analyzed} 条新闻。`;
         }
         setStatusMsg(`标的 ${symbol.toUpperCase()} 拉取完成 (${res.status || "ok"}, 写入 ${res.rows_written ?? 0} 行)${analysisMessage}`);
-        await loadMarketData({ symbol, market, sector: sectorName, days: lookback }, { remember: true });
+        await loadMarketData({ symbol, market, sector: sectorName, ...dateRange }, { remember: true });
       }
     } catch (err) {
       if (kind === "sector") {
@@ -370,7 +397,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
   const latestFund = fundamentals[0];
   const latestBar = bars.length > 0 ? bars[bars.length - 1] : null;
   const edited = symbol.trim().toUpperCase() !== queriedStock.inputSymbol || market !== queriedStock.market ||
-    Number(daysInput) !== queriedStock.days;
+    dateRange.start_date !== queriedStock.start_date || dateRange.end_date !== queriedStock.end_date;
   const marketName = queriedStock.market === "CN" ? "A 股" : "美股";
 
   const quotePanel = (
@@ -379,9 +406,9 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
             <div>
               <h2>{queriedStock.name || queriedStock.symbol} <small>{queriedStock.name ? queriedStock.symbol + " · " : ""}{marketName}</small></h2>
               <p>日线 K 线与成交量{latestBar && " · " + (latestBar.date || latestBar.trade_date || "")}</p>
-              <p className="muted">{bars.length} 根日线 / 请求 {queriedStock.days} 根</p>
+              <p className="muted">{queriedStock.start_date} 至 {queriedStock.end_date} · {bars.length} 根日线</p>
             </div>
-            <div className="quote"><span>最新收盘</span><strong>{formatNumber(latestBar?.close)}</strong></div>
+            <div className="quote"><span>区间末收盘</span><strong>{formatNumber(latestBar?.close)}</strong></div>
           </div>
           {latestBar && (
             <dl className="quote-tape">
@@ -393,13 +420,18 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
           )}
           <div className="chart-periods" aria-label="日线范围">
             <span>{latestBar?.source || "日线"}</span>
-            {[20, 60, 120].map((days) => (
-              <button key={days} type="button" className="btn-chip" aria-pressed={!edited && queriedStock.days === days}
-                disabled={loading || Boolean(ingesting) || edited} onClick={() => {
-                  setDaysInput(String(days));
-                  void loadMarketData({ symbol: queriedStock.inputSymbol, market: queriedStock.market, sector: queriedSector, days }, { remember: true });
-                }}>{days} 日</button>
-            ))}
+            {[20, 60, 120].map((days) => {
+              const range = recentMarketRange(days);
+              const active = !edited && range.start_date === queriedStock.start_date && range.end_date === queriedStock.end_date;
+              return (
+                <button key={days} type="button" className="btn-chip" aria-pressed={active}
+                  disabled={loading || Boolean(ingesting) || edited} onClick={() => {
+                    setDateRange(range);
+                    void loadMarketData({ symbol: queriedStock.inputSymbol, market: queriedStock.market, sector: queriedSector, ...range },
+                      { fetchMissing: true, remember: true });
+                  }}>近 {days} 天</button>
+              );
+            })}
           </div>
           <div className="chart-frame">
             <div ref={chartElRef} data-testid="market-chart" className="chart-box market-chart"
@@ -407,7 +439,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
             {bars.length === 0 && (loading ? (
               <div className="chart-empty" role="status">正在加载日线</div>
             ) : (
-              <div className="chart-empty" data-testid="market-bars-empty">暂无日线数据。请核对代码和市场，或稍后重试。</div>
+              <div className="chart-empty" data-testid="market-bars-empty">所选区间暂无日线数据。</div>
             ))}
           </div>
         </section>
@@ -523,8 +555,9 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
                         onClick={() => {
                           setSymbol(c.symbol);
                           setMarket("CN");
-                          setDaysInput(String(queriedStock.days));
-                          void loadMarketData({ symbol: c.symbol, market: "CN", sector: queriedSector, days: queriedStock.days }, { remember: true });
+                          const range = { start_date: queriedStock.start_date, end_date: queriedStock.end_date };
+                          setDateRange(range);
+                          void loadMarketData({ symbol: c.symbol, market: "CN", sector: queriedSector, ...range }, { remember: true });
                         }}>{c.name && <span className="symbol-name">{c.name}</span>}
                         <span className="symbol-code">{c.symbol}</span>
                       </button></td>
@@ -547,7 +580,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
     <section className="card news-panel" id="market-news">
           <h3 className="card-title">新闻与公告 ({news.length + edgarFilings.length})</h3>
           <p className="news-update-hint">
-            点击「按需拉取个股」更新新闻并分析情绪。模型使用投研工作台的连接配置，待分析的新闻显示关键词判断结果。
+            点击「按需拉取个股」更新新闻并分析情绪。默认使用「设置」中的模型连接，待分析的新闻显示关键词判断结果。
           </p>
           <div className="list-scroll">
             {edgarFilings.map((f) => (
@@ -563,25 +596,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
             {news.length === 0 && edgarFilings.length === 0 ? (
               <div className="muted">暂无新闻或申报记录</div>
             ) : (
-              news.map((n) => (
-                <div key={n.event_id} className="news-item">
-                  <div className="news-title">
-                    {isSafeHttpUrl(n.url) ? (
-                      <a href={n.url.trim()} target="_blank" rel="noopener noreferrer">{n.title}</a>
-                    ) : n.title}
-                  </div>
-                  <div className="news-meta">
-                    {n.published_at || "—"} · {n.source || "JEVDB"} ·{" "}
-                    <span className="news-sentiment" data-sentiment={n.sentiment}>
-                      {n.sentiment_source === "keyword" && n.sentiment === "neutral"
-                        ? "待分析"
-                        : n.sentiment ? NEWS_SENTIMENT_LABELS[n.sentiment] : "待分析"}
-                    </span>
-                    {n.sentiment_source === "model" && " · 模型分析"}
-                    {n.sentiment_source === "keyword" && n.sentiment !== "neutral" && " · 关键词判断"}
-                  </div>
-                </div>
-              ))
+              news.map((n) => <NewsRow key={n.event_id} news={n} />)
             )}
           </div>
         </section>
@@ -593,9 +608,8 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
         event.preventDefault();
         if (loading || ingesting) return;
         setStatusMsg("");
-        const lookback = readDays();
-        if (lookback !== null) {
-          void loadMarketData({ symbol, market, sector: sectorName, days: lookback }, { fetchMissing: true, remember: true });
+        if (validateDateRange()) {
+          void loadMarketData({ symbol, market, sector: sectorName, ...dateRange }, { fetchMissing: true, remember: true });
         }
       }}>
         <label className="field">
@@ -611,11 +625,21 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
             <option value="US">美股</option>
           </select>
         </label>
-        <label className="field">
-          <span>日线天数</span>
-          <input className="input" type="number" min={MIN_KLINE_DAYS} max={MAX_KLINE_DAYS}
-            value={daysInput} placeholder={String(DEFAULT_KLINE_DAYS)}
-            onChange={(e) => setDaysInput(e.target.value)} aria-label="K线天数" />
+        <label className="date-field market-date-field">
+          <span>日线开始日期</span>
+          <input className="input" type="date" required value={dateRange.start_date}
+            onInput={(e) => {
+              const start_date = e.currentTarget.value;
+              setDateRange((range) => ({ ...range, start_date }));
+            }} />
+        </label>
+        <label className="date-field market-date-field">
+          <span>日线结束日期</span>
+          <input className="input" type="date" required value={dateRange.end_date}
+            onInput={(e) => {
+              const end_date = e.currentTarget.value;
+              setDateRange((range) => ({ ...range, end_date }));
+            }} />
         </label>
         <button type="submit" className="btn" disabled={loading || Boolean(ingesting)}>
           {loading ? "加载中…" : "查询行情与基本面"}
@@ -629,7 +653,7 @@ export default function MarketView({ modelConnection }: { modelConnection: Model
       {errorMsg && <div className="err" role="alert">{errorMsg}</div>}
 
       {edited && bars.length > 0 && (
-        <p className="result-notice" role="status">当前展示上次查询：{queriedStock.symbol} · {marketName}</p>
+        <p className="result-notice" role="status">当前展示上次查询：{queriedStock.symbol} · {marketName} · {queriedStock.start_date} 至 {queriedStock.end_date}</p>
       )}
       <div className="market-data">
         {sectorPanel}

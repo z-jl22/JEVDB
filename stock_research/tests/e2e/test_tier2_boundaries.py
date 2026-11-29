@@ -561,11 +561,11 @@ def test_T2_E5_02_backtest_single_trading_day(e2e_mode: str, isolated_env: dict[
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
         bt_mod = importlib.import_module("stock_research.quant.backtest")
-        res = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-04-24", 100000.0, 42, "CN"))
+        res = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-04-24", 100000.0, 42, "CN"))
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
-        res = ch.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-04-24", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        res = ch.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-04-24", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
     assert len(res["equity_curve"]) == 1
     assert res["metrics"]["max_drawdown"] == pytest.approx(0.0)
@@ -581,14 +581,14 @@ def test_T2_E5_03_backtest_missing_strategy_or_empty_bars_error(e2e_mode: str, i
         with pytest.raises((KeyError, ValueError)):
             bt_mod.run_backtest("nonexistent_strat", ["000858"], "2025-04-24", "2025-05-15")
         with pytest.raises((KeyError, ValueError)):
-            bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2099-01-01", "2099-01-05")
+            bt_mod.run_backtest("cn_daily_price_momentum", ["000858"], "2099-01-01", "2099-01-05")
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
         with pytest.raises((KeyError, ValueError)):
             ch.run_backtest("nonexistent_strat", ["000858"], "2025-04-24", "2025-05-15", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
         with pytest.raises((KeyError, ValueError)):
-            ch.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2099-01-01", "2099-01-05", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+            ch.run_backtest("cn_daily_price_momentum", ["000858"], "2099-01-01", "2099-01-05", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
 
 def test_T2_E5_04_strategy_invalid_spec_rejected(e2e_mode: str, isolated_env: dict[str, Path]):
@@ -600,14 +600,14 @@ def test_T2_E5_04_strategy_invalid_spec_rejected(e2e_mode: str, isolated_env: di
         with pytest.raises(Exception):
             st_mod.StrategySpec(strategy_id="bad_mkt", name="Bad", style="value", market="INVALID", description="Bad")
         with pytest.raises(ValueError):
-            bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", initial_capital=-1000.0)
+            bt_mod.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", initial_capital=-1000.0)
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
         with pytest.raises(ValueError):
             ch.StrategySpec(strategy_id="bad_mkt", name="Bad", style="value", market="INVALID", description="Bad")
         with pytest.raises(ValueError):
-            ch.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", initial_capital=-1000.0, db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+            ch.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", initial_capital=-1000.0, db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
 
 def test_T2_E5_05_backtest_determinism_invariant_to_unrelated_db_writes(e2e_mode: str, isolated_env: dict[str, Path]):
@@ -616,7 +616,7 @@ def test_T2_E5_05_backtest_determinism_invariant_to_unrelated_db_writes(e2e_mode
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
         bt_mod = importlib.import_module("stock_research.quant.backtest")
-        r1 = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
+        r1 = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
         schema_mod = importlib.import_module("stock_research.storage.schema")
         con = schema_mod.init_db(str(isolated_env["db_path"]))
         con.execute(
@@ -626,13 +626,13 @@ def test_T2_E5_05_backtest_determinism_invariant_to_unrelated_db_writes(e2e_mode
             """
         )
         con.close()
-        r2 = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
+        r2 = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
-        r1 = ch.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        r1 = ch.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
         ch.ingest_us_stock("AAPL", period="1mo", db_path=isolated_env["db_path"])
-        r2 = ch.run_backtest("cn_daily_momentum_sentiment", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        r2 = ch.run_backtest("cn_daily_price_momentum", ["000858"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
     assert r1["reproducibility_hash"] == r2["reproducibility_hash"]
     assert r1["equity_curve"] == r2["equity_curve"]
@@ -720,7 +720,7 @@ def test_T2_E7_01_paper_reject_insufficient_cash(e2e_mode: str, isolated_env: di
 
 def test_T2_E7_02_paper_reject_oversell(e2e_mode: str, isolated_env: dict[str, Path]):
     svc = _new_ledger(e2e_mode, isolated_env["ledger_db_path"])
-    svc.reset_account(100000.0)
+    svc.reset_account(100000.0, initial_date="2025-05-14")
     d1 = svc.get_account_summary()["current_date"]
     d2 = _next_day(d1, 1)
     bar = {"open": 130.11, "high": 131.66, "low": 129.90, "close": 130.85, "prev_close": 129.05}
@@ -803,7 +803,7 @@ def test_T2_E8_02_api_backtest_invalid_params_returns_4xx(e2e_mode: str, isolate
     try:
         for body in (
             {"strategy_id": "missing_strat_xyz", "symbols": ["000858"], "start_date": "2025-04-24", "end_date": "2025-05-15"},
-            {"strategy_id": "cn_daily_momentum_sentiment", "symbols": ["000858"], "start_date": "2025-04-24", "end_date": "2025-05-15", "initial_capital": -1.0},
+            {"strategy_id": "cn_daily_price_momentum", "symbols": ["000858"], "start_date": "2025-04-24", "end_date": "2025-05-15", "initial_capital": -1.0},
         ):
             with pytest.raises(HTTPError) as exc:
                 _http_json("POST", f"{base_url}/api/quant/backtest", body)

@@ -26,7 +26,6 @@ export default function AgentWorkspace({ onConnectionChange, settingsRevision }:
   settingsRevision: number;
 }) {
   const [prompt, setPrompt] = useState("");
-  const [mode, setMode] = useState("auto");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
@@ -80,7 +79,7 @@ export default function AgentWorkspace({ onConnectionChange, settingsRevision }:
 
     const request: AgentQueryRequest = {
       prompt: cleanPrompt,
-      mode,
+      mode: "auto",
       base_url: effectiveBaseUrl || undefined,
       api_key: apiKey.trim() || undefined,
       model: effectiveModel,
@@ -355,24 +354,14 @@ export default function AgentWorkspace({ onConnectionChange, settingsRevision }:
           aria-label="研究问题输入框"
         />
         <div className="query-actions">
-        <select
-          className="select"
-          value={mode}
-          onChange={(e) => setMode(e.target.value)}
-          aria-label="研究模式"
-        >
-          <option value="auto">智能模式</option>
-          <option value="value">价值投资</option>
-          <option value="quant">量化策略</option>
-        </select>
-        <button
-          data-testid="agent-submit"
-          className="btn"
-          type="submit"
-          disabled={running}
-        >
-          {running ? "研判执行中..." : "发起投研分析"}
-        </button>
+          <button
+            data-testid="agent-submit"
+            className="btn"
+            type="submit"
+            disabled={running}
+          >
+            {running ? "研判执行中..." : "发起投研分析"}
+          </button>
         </div>
       </form>
 

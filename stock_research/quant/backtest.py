@@ -8,8 +8,8 @@ execution (day t+1 open), CN A-share rules (T+1, 100-share buy lot, 1-share sell
 from __future__ import annotations
 
 import csv
-from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime, timedelta
+from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
@@ -19,15 +19,26 @@ from pathlib import Path
 import re
 import statistics
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from stock_research.config import get_settings
 
 from .risk import compute_risk_metrics
 from .strategies import (
+    MEAN_REVERSION_STRATEGY_ID,
+    PRICE_MOMENTUM_STRATEGY_ID,
+    SENTIMENT_MOMENTUM_STRATEGY_ID,
     StrategySpec,
     evaluate_strategy_signals,
     get_strategy,
 )
+
+CN_NEWS_CUTOFF = time(15)
+MODEL_NEWS_LABELS = ("positive", "negative", "neutral")
+
+
+class ModelNewsUnavailableError(ValueError):
+    """The news strategy cannot evaluate any signals for this run."""
 
 _POSITIVE_KEYWORDS = (
     "增长",
@@ -138,7 +149,6 @@ class BacktestResult:
     equity_curve: list[dict[str, Any]]
     trades: list[dict[str, Any]]
     metrics: dict[str, Any]
-    benchmark_metrics: dict[str, Any]
     assumptions: dict[str, Any]
     reproducibility_hash: str
 
@@ -157,7 +167,6 @@ class BacktestResult:
             "equity_curve": list(self.equity_curve),
             "trades": list(self.trades),
             "metrics": dict(self.metrics),
-            "benchmark_metrics": dict(self.benchmark_metrics),
             "assumptions": dict(self.assumptions),
             "reproducibility_hash": self.reproducibility_hash,
         }
@@ -175,9 +184,9 @@ class ComparisonResult:
     ranking: list[dict[str, Any]]
     aligned_equity_curves: list[dict[str, Any]]
     aligned_drawdown_curves: list[dict[str, Any]]
-    benchmark_curve: list[dict[str, Any]]
     trade_logs: dict[str, list[dict[str, Any]]]
     reproducibility_hash: str
+    skipped_strategies: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -191,9 +200,9 @@ class ComparisonResult:
             "ranking": list(self.ranking),
             "aligned_equity_curves": list(self.aligned_equity_curves),
             "aligned_drawdown_curves": list(self.aligned_drawdown_curves),
-            "benchmark_curve": list(self.benchmark_curve),
             "trade_logs": dict(self.trade_logs),
             "reproducibility_hash": self.reproducibility_hash,
+            **({"skipped_strategies": dict(self.skipped_strategies)} if self.skipped_strategies else {}),
         }
 
 
@@ -416,6 +425,7 @@ def load_bars_from_duckdb(
     market: str | None = None,
     db_path: str | Path | None = None,
     con: Any | None = None,
+    include_baseline: bool = True,
 ) -> list[dict[str, Any]]:
     """Load daily OHLCV bars from DuckDB market_bars table."""
     import duckdb
@@ -451,6 +461,10 @@ def load_bars_from_duckdb(
         placeholders = ", ".join("?" for _ in norm_syms)
         clauses = [f"UPPER(symbol) IN ({placeholders})"]
         params: list[Any] = list(norm_syms)
+        if not include_baseline:
+            if "source" not in cols:
+                return []
+            clauses.append("TRIM(source) <> '' AND source <> 'static_baseline'")
         if market and "market" in cols:
             clauses.append("UPPER(market) = ?")
             params.append(market.strip().upper())
@@ -526,6 +540,8 @@ def _load_optional_duckdb_context(
     end_date: str,
     *,
     market: str | None = None,
+    use_model_news: bool = False,
+    include_news: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
     placeholders = ", ".join("?" for _ in symbols)
@@ -576,20 +592,28 @@ def _load_optional_duckdb_context(
                 }
             )
 
-    if "news_events" in tables:
+    if include_news and "news_events" in tables:
         n_cols = {row[1] for row in con.execute("PRAGMA table_info('news_events')").fetchall()}
-        clauses = [f"UPPER(symbol) IN ({placeholders})"]
+        model_expr = "NULL"
+        model_join = ""
+        if use_model_news and "news_sentiment_analysis" in tables and {"event_id", "market"}.issubset(n_cols):
+            from stock_research.storage.schema import NEWS_SENTIMENT_JOIN
+
+            model_expr = "a.sentiment"
+            model_join = NEWS_SENTIMENT_JOIN
+        clauses = [f"UPPER(n.symbol) IN ({placeholders})"]
         params = list(symbols)
         if mkt_u and "market" in n_cols:
-            clauses.append("UPPER(market) = ?")
+            clauses.append("UPPER(n.market) = ?")
             params.append(mkt_u)
-        order_parts = ["published_at ASC NULLS FIRST"]
+        order_parts = ["n.published_at ASC NULLS FIRST"]
         if "event_id" in n_cols:
-            order_parts.append("event_id ASC")
+            order_parts.append("n.event_id ASC")
         rows = con.execute(
             f"""
-            SELECT UPPER(symbol), published_at, title, summary, sentiment_label
-            FROM news_events
+            SELECT UPPER(n.symbol), n.published_at, n.title, n.summary, n.sentiment_label, {model_expr}
+            FROM news_events n
+            {model_join}
             WHERE {' AND '.join(clauses)}
             ORDER BY {', '.join(order_parts)}
             """,
@@ -603,6 +627,7 @@ def _load_optional_duckdb_context(
                     "title": str(r[2] or ""),
                     "summary": str(r[3] or ""),
                     "sentiment_label": str(r[4] or ""),
+                    "model_sentiment": r[5],
                 }
             )
     return funds, news
@@ -615,6 +640,9 @@ def _normalize_bars(
     end_date: date,
     db_path: str | Path | None,
     con: Any | None,
+    *,
+    use_model_news: bool = False,
+    include_news: bool = True,
 ) -> tuple[dict[tuple[date, str], _Bar], list[dict[str, Any]], list[dict[str, Any]]]:
     import duckdb
 
@@ -714,6 +742,8 @@ def _normalize_bars(
                 symbols,
                 end_date.isoformat(),
                 market=market,
+                use_model_news=use_model_news,
+                include_news=include_news,
             )
         else:
             target = Path(db_path) if db_path is not None else _default_market_db_path()
@@ -726,6 +756,8 @@ def _normalize_bars(
                         symbols,
                         end_date.isoformat(),
                         market=market,
+                        use_model_news=use_model_news,
+                        include_news=include_news,
                     )
                 finally:
                     tmp_con.close()
@@ -826,8 +858,10 @@ def classify_news_sentiment(item: dict[str, Any]) -> Literal["positive", "negati
 def _normalize_news(
     news: list[dict[str, Any]] | None,
     market: str | None = None,
-) -> dict[str, list[tuple[date, int]]]:
-    by_sym: dict[str, list[tuple[date, int]]] = {}
+    *,
+    model_only: bool = False,
+) -> dict[str, list[tuple[date, bool, int]]]:
+    by_sym: dict[str, list[tuple[date, bool, int]]] = {}
     scores = {"positive": 1, "negative": -1, "neutral": 0}
     for item in news or []:
         sym = _normalize_symbol_for_market(str(item.get("symbol") or ""), market)
@@ -837,7 +871,23 @@ def _normalize_news(
         pub_dt = _to_date_or_none(pub_raw)
         if pub_dt is None:
             continue
-        by_sym.setdefault(sym, []).append((pub_dt, scores[classify_news_sentiment(item)]))
+        before_close = True
+        if model_only:
+            label = item.get("model_sentiment")
+            if label not in MODEL_NEWS_LABELS:
+                continue
+            # A date-only source may store midnight as a placeholder, so use it from the following day.
+            text = str(pub_raw).strip()
+            if text.endswith("z"):
+                text = text[:-1] + "Z"
+            stamp = datetime.fromisoformat(text)
+            if stamp.tzinfo is not None:
+                stamp = stamp.astimezone(ZoneInfo("Asia/Shanghai"))
+            pub_dt = stamp.date()
+            before_close = time.min < stamp.time() <= CN_NEWS_CUTOFF
+        else:
+            label = classify_news_sentiment(item)
+        by_sym.setdefault(sym, []).append((pub_dt, before_close, scores[label]))
     for sym in by_sym:
         by_sym[sym].sort(key=lambda pair: pair[0])
     return by_sym
@@ -874,10 +924,12 @@ def _build_features(
     day: date,
     params: dict[str, Any],
     funds_for_sym: list[dict[str, Any]],
-    news_for_sym: list[tuple[date, int]],
+    news_for_sym: list[tuple[date, bool, int]],
     held_qty: int,
     avg_cost: float,
     hold_days: int,
+    *,
+    require_model_news: bool = False,
 ) -> dict[str, Any]:
     cur = bar_hist[-1]
     closes = [b.close for b in bar_hist]
@@ -964,11 +1016,16 @@ def _build_features(
 
     # Causal news within [day - sent_days + 1, day]
     cutoff = day - timedelta(days=sent_days - 1)
-    recent_news = [score for pub_dt, score in news_for_sym if cutoff <= pub_dt <= day]
+    recent_news = [
+        score for pub_dt, before_close, score in news_for_sym
+        if cutoff <= pub_dt <= day and (pub_dt < day or before_close)
+    ]
     news_count = len(recent_news)
     pos_count = sum(1 for s in recent_news if s > 0)
     neg_count = sum(1 for s in recent_news if s < 0)
-    sentiment_score = statistics.fmean(recent_news) if news_count > 0 else 0.0
+    sentiment_score = None if require_model_news else 0.0
+    if recent_news:
+        sentiment_score = statistics.fmean(recent_news)
 
     return {
         "open": cur.open,
@@ -1131,10 +1188,21 @@ def run_backtest(
     for sym in norm_syms:
         _resolve_max_weight(spec.params, market_rules[sym])
 
-    bar_map, db_funds, db_news = _normalize_bars(bars, norm_syms, mkt, end_dt, db_path, con)
+    model_news_strategy = spec.strategy_id == SENTIMENT_MOMENTUM_STRATEGY_ID
+    use_news = spec.strategy_id != PRICE_MOMENTUM_STRATEGY_ID and not (
+        spec.strategy_id == MEAN_REVERSION_STRATEGY_ID and spec.source == "builtin"
+    )
+    if model_news_strategy and mkt != "CN":
+        raise ModelNewsUnavailableError("日频动量与新闻情绪策略仅支持 A 股。")
+    bar_map, db_funds, db_news = _normalize_bars(
+        bars, norm_syms, mkt, end_dt, db_path, con, use_model_news=model_news_strategy,
+        include_news=use_news,
+    )
     all_days = sorted({dt for dt, _ in bar_map if start_dt <= dt <= end_dt})
     if not all_days:
         raise ValueError(f"No bars available for {norm_syms} in [{start_dt}, {end_dt}]")
+    if model_news_strategy and not get_settings(ensure_dirs=False).deepseek_api_key:
+        raise ModelNewsUnavailableError("请在「设置」中配置模型连接和 API Key，再运行日频动量与新闻情绪策略。")
 
     fund_map = _normalize_fundamentals(
         fundamentals if fundamentals is not None else db_funds,
@@ -1143,7 +1211,8 @@ def run_backtest(
     news_map = _normalize_news(
         news if news is not None else db_news,
         market=mkt,
-    )
+        model_only=model_news_strategy,
+    ) if use_news else {}
 
     # Pre-seed previous close and warmup bar history strictly prior to start_dt
     bar_history_by_sym: dict[str, list[_Bar]] = {s: [] for s in norm_syms}
@@ -1163,8 +1232,8 @@ def run_backtest(
     equity_curve: list[dict[str, Any]] = []
     trades: list[dict[str, Any]] = []
     peak_equity = cash
-    benchmark_anchors: dict[str, float] = {}
-    benchmark_curve: list[dict[str, Any]] = []
+    days_with_model_news = 0
+    days_checked_for_news = 0
 
     for day_idx, day in enumerate(all_days):
         # Phase 1: Execute pending signals from day_{t-1} close at day_t open
@@ -1175,6 +1244,7 @@ def run_backtest(
         for sig in ordered_signals:
             sym = sig["symbol"]
             action = sig["action"]
+            signal_details = {"signal_date": sig["date"], "signal_conditions": sig["conditions"]}
             rule = market_rules[sym]
             bar = bar_map.get((day, sym))
             if bar is None:
@@ -1195,6 +1265,7 @@ def run_backtest(
                         "realized_pnl": None,
                         "reason": "no_bar_on_trade_date",
                         "signal_reason": sig["reason"],
+                        **signal_details,
                         "cash_after": _cents(cash),
                     }
                 )
@@ -1227,6 +1298,7 @@ def run_backtest(
                             "realized_pnl": None,
                             "reason": "price_limit_exceeded",
                             "signal_reason": sig["reason"],
+                            **signal_details,
                             "cash_after": _cents(cash),
                         }
                     )
@@ -1250,6 +1322,7 @@ def run_backtest(
                         "realized_pnl": None,
                         "reason": "outside_bar_range",
                         "signal_reason": sig["reason"],
+                        **signal_details,
                         "cash_after": _cents(cash),
                     }
                 )
@@ -1289,6 +1362,7 @@ def run_backtest(
                             "realized_pnl": None,
                             "reason": skip_reason,
                             "signal_reason": sig["reason"],
+                            **signal_details,
                             "cash_after": _cents(cash),
                         }
                     )
@@ -1335,6 +1409,7 @@ def run_backtest(
                         "total_fee": total_fee,
                         "realized_pnl": realized_pnl,
                         "reason": sig["reason"],
+                        **signal_details,
                         "cash_after": cash,
                     }
                 )
@@ -1384,6 +1459,7 @@ def run_backtest(
                             "realized_pnl": None,
                             "reason": "insufficient_cash_or_limit",
                             "signal_reason": sig["reason"],
+                            **signal_details,
                             "cash_after": _cents(cash),
                         }
                     )
@@ -1411,6 +1487,7 @@ def run_backtest(
                         "total_fee": total_fee,
                         "realized_pnl": None,
                         "reason": sig["reason"],
+                        **signal_details,
                         "cash_after": cash,
                     }
                 )
@@ -1422,8 +1499,6 @@ def run_backtest(
             if bar is not None:
                 bar_history_by_sym[sym].append(bar)
                 last_known_close[sym] = bar.close
-                if sym not in benchmark_anchors:
-                    benchmark_anchors[sym] = bar.close
             sym_qty = sum(lot[0] for lot in lots[sym])
             if sym_qty > 0 and sym in last_known_close:
                 market_value += sym_qty * last_known_close[sym]
@@ -1434,25 +1509,15 @@ def run_backtest(
             peak_equity = equity
         drawdown = round((peak_equity - equity) / peak_equity, 6) if peak_equity > 0 else 0.0
 
-        # Equal-weight buy-and-hold benchmark
-        rel_vals = [
-            last_known_close[s] / benchmark_anchors[s]
-            for s in norm_syms
-            if s in benchmark_anchors and s in last_known_close and benchmark_anchors[s] > 0
-        ]
-        bench_equity = _cents(float(initial_capital) * statistics.fmean(rel_vals)) if rel_vals else _cents(float(initial_capital))
-
         equity_curve.append(
             {
                 "date": day.isoformat(),
                 "equity": equity,
-                "benchmark_equity": bench_equity,
                 "drawdown": drawdown,
                 "cash": cash,
                 "market_value": market_value,
             }
         )
-        benchmark_curve.append({"date": day.isoformat(), "equity": bench_equity})
 
         # Phase 3: Evaluate causal signals at day_t close for day_{t+1} open
         pending_signals = []
@@ -1476,7 +1541,12 @@ def run_backtest(
                     held_qty,
                     avg_cost,
                     hold_days,
+                    require_model_news=model_news_strategy,
                 )
+                if model_news_strategy:
+                    days_checked_for_news += 1
+                    if feats["has_news"]:
+                        days_with_model_news += 1
                 prev_feats = prev_features_by_sym.get(sym)
                 sig_out = evaluate_strategy_signals(
                     spec,
@@ -1484,37 +1554,34 @@ def run_backtest(
                     prev_feats,
                     has_position=held_qty > 0,
                     hold_days=hold_days,
+                    include_conditions=True,
                 )
                 prev_features_by_sym[sym] = feats
 
                 action = sig_out["action"]
                 if action == "SELL" and held_qty > 0:
-                    pending_signals.append(
-                        {"symbol": sym, "action": "SELL", "score": sig_out["score"], "reason": sig_out["reason"]}
-                    )
+                    pending_signals.append({"symbol": sym, "date": day.isoformat(), **sig_out})
                 elif action == "BUY":
                     rule = market_rules[sym]
                     max_w = _resolve_max_weight(spec.params, rule)
                     cur_w = (held_qty * last_known_close[sym] / equity) if equity > 0 else 0.0
                     if cur_w < max_w - 1e-6:
-                        pending_signals.append(
-                            {"symbol": sym, "action": "BUY", "score": sig_out["score"], "reason": sig_out["reason"]}
-                        )
+                        pending_signals.append({"symbol": sym, "date": day.isoformat(), **sig_out})
 
         for sym in norm_syms:
             bar = bar_map.get((day, sym))
             if bar is not None:
                 previous_close[sym] = bar.close
 
+    if model_news_strategy and not days_with_model_news:
+        raise ModelNewsUnavailableError(
+            "回测区间内没有可用于交易判断的模型新闻情绪结果。"
+            "策略只使用信号生成时已经发布、且模型能判断情绪的新闻。"
+        )
+
     metrics = compute_risk_metrics(
         equity_curve,
         trades,
-        initial_capital=float(initial_capital),
-        risk_free_rate=risk_free_rate,
-    )
-    benchmark_metrics = compute_risk_metrics(
-        benchmark_curve,
-        [],
         initial_capital=float(initial_capital),
         risk_free_rate=risk_free_rate,
     )
@@ -1523,9 +1590,12 @@ def run_backtest(
         "execution_model": "Causal signals evaluated at day_t close execute at day_{t+1} open; sells before buys",
         "market": mkt,
         "rules": {sym: market_rules[sym].to_dict() for sym in norm_syms},
-        "benchmark": "Equal-weight buy-and-hold across selected symbols anchored on first trading day",
         "price_limit_note": "CN default +/-10% main-board limit against prior close (override via rules_override)" if mkt == "CN" else "US has no daily price limit",
     }
+    if model_news_strategy:
+        assumptions["model_news_coverage"] = {
+            "days_with_labels": days_with_model_news, "days_checked": days_checked_for_news,
+        }
 
     hash_payload = {
         "strategy_id": spec.strategy_id,
@@ -1541,7 +1611,10 @@ def run_backtest(
         "market_rules": {sym: market_rules[sym].to_dict() for sym in norm_syms},
         "bars_count": len(bar_map),
         "equity_curve": equity_curve,
-        "trades": trades,
+        "trades": [
+            {key: value for key, value in trade.items() if key not in {"signal_date", "signal_conditions"}}
+            for trade in trades
+        ],
     }
     repro_hash = hashlib.sha256(
         json.dumps(hash_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -1561,7 +1634,6 @@ def run_backtest(
         equity_curve=equity_curve,
         trades=trades,
         metrics=metrics,
-        benchmark_metrics=benchmark_metrics,
         assumptions=assumptions,
         reproducibility_hash=repro_hash,
     )
@@ -1571,7 +1643,7 @@ def _align_comparison_curves(
     ordered_ids: list[str],
     results: dict[str, BacktestResult],
     initial_capital: float,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     all_dates = sorted({row["date"] for sid in ordered_ids for row in results[sid].equity_curve})
     by_sid_date = {
         sid: {row["date"]: row for row in results[sid].equity_curve}
@@ -1580,16 +1652,13 @@ def _align_comparison_curves(
     init_cap = _cents(float(initial_capital))
     last_eq: dict[str, float] = {sid: init_cap for sid in ordered_ids}
     last_dd: dict[str, float] = {sid: 0.0 for sid in ordered_ids}
-    last_bench: float = init_cap
 
     aligned_equity_curves: list[dict[str, Any]] = []
     aligned_drawdown_curves: list[dict[str, Any]] = []
-    benchmark_curve: list[dict[str, Any]] = []
 
     for dt_str in all_dates:
         eq_row: dict[str, Any] = {"date": dt_str}
         dd_row: dict[str, Any] = {"date": dt_str}
-        bench_val: float | None = None
         for sid in ordered_ids:
             pt = by_sid_date[sid].get(dt_str)
             if pt is not None:
@@ -1599,26 +1668,12 @@ def _align_comparison_curves(
                     last_eq[sid] = float(eq_v)
                 if isinstance(dd_v, (int, float)) and not isinstance(dd_v, bool) and math.isfinite(float(dd_v)):
                     last_dd[sid] = float(dd_v)
-                b_v = pt.get("benchmark_equity")
-                if (
-                    bench_val is None
-                    and isinstance(b_v, (int, float))
-                    and not isinstance(b_v, bool)
-                    and math.isfinite(float(b_v))
-                ):
-                    bench_val = float(b_v)
             eq_row[sid] = last_eq[sid]
             dd_row[sid] = last_dd[sid]
-        if bench_val is None:
-            bench_val = last_bench
-        else:
-            last_bench = bench_val
-        eq_row["benchmark_equity"] = bench_val
         aligned_equity_curves.append(eq_row)
         aligned_drawdown_curves.append(dd_row)
-        benchmark_curve.append({"date": dt_str, "equity": bench_val})
 
-    return aligned_equity_curves, aligned_drawdown_curves, benchmark_curve
+    return aligned_equity_curves, aligned_drawdown_curves
 
 
 def compare_strategies(
@@ -1646,30 +1701,40 @@ def compare_strategies(
 
     results: dict[str, BacktestResult] = {}
     ordered_ids: list[str] = []
+    skipped_strategies: dict[str, str] = {}
     for item in strategy_ids:
-        res = run_backtest(
-            item,
-            symbols,
-            start_date,
-            end_date,
-            initial_capital=initial_capital,
-            seed=seed,
-            market=market,
-            bars=bars,
-            fundamentals=fundamentals,
-            news=news,
-            rules_override=rules_override,
-            db_path=db_path,
-            con=con,
-            strategy_dir=strategy_dir,
-            risk_free_rate=risk_free_rate,
-        )
+        try:
+            res = run_backtest(
+                item,
+                symbols,
+                start_date,
+                end_date,
+                initial_capital=initial_capital,
+                seed=seed,
+                market=market,
+                bars=bars,
+                fundamentals=fundamentals,
+                news=news,
+                rules_override=rules_override,
+                db_path=db_path,
+                con=con,
+                strategy_dir=strategy_dir,
+                risk_free_rate=risk_free_rate,
+            )
+        except ModelNewsUnavailableError as exc:
+            sid = item.strategy_id if isinstance(item, StrategySpec) else item
+            skipped_strategies[sid] = str(exc)
+            continue
         if res.strategy_id not in results:
             ordered_ids.append(res.strategy_id)
         results[res.strategy_id] = res
+        skipped_strategies.pop(res.strategy_id, None)
+
+    if not ordered_ids:
+        raise ModelNewsUnavailableError(next(iter(skipped_strategies.values())))
 
     first_res = results[ordered_ids[0]]
-    aligned_equity_curves, aligned_drawdown_curves, benchmark_curve = _align_comparison_curves(
+    aligned_equity_curves, aligned_drawdown_curves = _align_comparison_curves(
         ordered_ids, results, initial_capital
     )
 
@@ -1734,7 +1799,7 @@ def compare_strategies(
         ranking=ranking,
         aligned_equity_curves=aligned_equity_curves,
         aligned_drawdown_curves=aligned_drawdown_curves,
-        benchmark_curve=benchmark_curve,
         trade_logs=trade_logs,
         reproducibility_hash=comp_hash,
+        skipped_strategies=skipped_strategies,
     )

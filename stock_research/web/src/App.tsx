@@ -11,7 +11,7 @@ const SettingsWorkspace = lazy(() => import("./components/SettingsWorkspace"));
 const settingsIcon = "M10 3h4l.6 2.1 1.9 1.1 2.1-.5 2 3.5-1.5 1.5v2.6l1.5 1.5-2 3.5-2.1-.5-1.9 1.1-.6 2.1h-4l-.6-2.1-1.9-1.1-2.1.5-2-3.5 1.5-1.5v-2.6L3.4 9.2l2-3.5 2.1.5 1.9-1.1L10 3Z M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z";
 
 const PAGES = {
-  agent: { title: "投研", icon: "M4 5h13a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-6l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3 5h8m-8 3h5" },
+  agent: { title: "投研智能体", icon: "M4 5h13a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-6l-5 4v-4H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3 5h8m-8 3h5" },
   market: { title: "行情", icon: "M5 3v5m0 5v7m7-17v3m0 6v8m7-17v8m0 5v4M3 8h4v5H3zm7-2h4v6h-4zm7 5h4v5h-4z" },
   quant: { title: "策略回测", icon: "M3 3v17h18M7 14l4-5 4 3 5-7m-4 0h4v4" },
   paper: { title: "模拟交易", icon: "M3 7h15a2 2 0 0 1 2 2v10H4a2 2 0 0 1-2-2V7a3 3 0 0 1 3-3h12v3m3 5h-5a2 2 0 0 0 0 4h5" },

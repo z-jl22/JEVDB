@@ -46,6 +46,27 @@ def _assert_json_safe(testcase: unittest.TestCase, obj: object) -> None:
 
 
 class TestStrategyRegistry(unittest.TestCase):
+    def test_upgrade_saved_builtin_mean_reversion(self) -> None:
+        sid = "cn_mean_reversion_daily"
+        legacy = BUILTIN_STRATEGIES[sid].to_dict()
+        legacy["version"] = 1
+        legacy["params"]["min_sentiment"] = -0.5
+        legacy["rules"]["buy"] = {"field": "sentiment_score", "op": ">", "param": "min_sentiment"}
+        with tempfile.TemporaryDirectory() as td:
+            con = jevdb.connect(":memory:")
+            try:
+                save_strategy(legacy, strategy_dir=td, con=con)
+                upgraded = get_strategy(sid, strategy_dir=td, con=con)
+                self.assertEqual(upgraded.to_dict(), BUILTIN_STRATEGIES[sid].to_dict())
+                self.assertEqual(con.execute("SELECT version FROM quant_strategies WHERE strategy_id = ?", [sid]).fetchone(), (2,))
+                self.assertEqual(json.loads((Path(td) / f"{sid}.json").read_text())["version"], 2)
+
+                save_strategy({**legacy, "source": "user"}, strategy_dir=td)
+                ensure_builtin_strategies(strategy_dir=td)
+                self.assertEqual(get_strategy(sid, strategy_dir=td).rules["buy"], legacy["rules"]["buy"])
+            finally:
+                con.close()
+
     def test_builtin_strategies_populated_and_filterable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             specs = list_strategies(strategy_dir=td)
@@ -54,6 +75,7 @@ class TestStrategyRegistry(unittest.TestCase):
             self.assertTrue(
                 {
                     "value_quality_margin_of_safety",
+                    "cn_daily_price_momentum",
                     "cn_daily_momentum_sentiment",
                     "cn_mean_reversion_daily",
                 }.issubset(ids)
@@ -265,7 +287,7 @@ class TestStrategyRegistry(unittest.TestCase):
 class TestBacktestDeterminismAndComparison(unittest.TestCase):
     def test_prices_csv_determinism_and_three_strategy_comparison(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ids = list(BUILTIN_STRATEGIES.keys())
+            ids = [sid for sid in BUILTIN_STRATEGIES if sid != "cn_daily_momentum_sentiment"]
             comp1 = compare_strategies(
                 ids,
                 ["000858", "601318"],
@@ -290,14 +312,28 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
             self.assertEqual(len(comp1.ranking), 3)
             self.assertEqual(len(comp1.aligned_equity_curves), 13)
             self.assertEqual(len(comp1.aligned_drawdown_curves), 13)
-            self.assertEqual(len(comp1.benchmark_curve), 13)
+            payload = comp1.to_dict()
+            self.assertNotIn("benchmark_curve", payload)
+            self.assertTrue(all("benchmark_equity" not in row for row in payload["aligned_equity_curves"]))
 
             for sid in ids:
                 res = comp1.results[sid]
                 self.assertEqual(res.reproducibility_hash, comp2.results[sid].reproducibility_hash)
+                self.assertNotIn("benchmark_metrics", payload["results"][sid])
+                self.assertTrue(all("benchmark_equity" not in row for row in res.equity_curve))
                 filled = [t for t in res.trades if t["status"] == "FILLED"]
                 self.assertGreaterEqual(len(filled), 2, f"{sid} should trigger >=2 filled trades on prices.csv")
-            _assert_json_safe(self, comp1.to_dict())
+            mean_reversion = run_backtest(
+                "cn_mean_reversion_daily", ["000858", "601318"], "2025-04-24", "2025-05-15",
+                bars=PRICES_CSV, strategy_dir=td,
+                news=[{"symbol": "000858", "published_at": "2025-04-25T12:00:00", "sentiment_label": "negative"}],
+            )
+            self.assertEqual(mean_reversion.trades, comp1.results["cn_mean_reversion_daily"].trades)
+            self.assertTrue(all(
+                condition["field"] != "sentiment_score"
+                for trade in mean_reversion.trades for condition in trade["signal_conditions"]
+            ))
+            _assert_json_safe(self, payload)
 
     def test_causal_execution_no_lookahead_and_cn_vs_us_rules(self) -> None:
         bars = [
@@ -316,7 +352,13 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
             style="quant_daily",
             market="CN",
             params={"max_weight": 0.5},
-            rules={"buy": {"field": "close", "op": ">", "value": 10.0}},
+            rules={"buy": {"any": [
+                {"all": [
+                    {"field": "close", "op": ">", "value": 10.0},
+                    {"field": "close", "op": "<", "value": 10.0},
+                ]},
+                {"field": "close", "op": ">", "value": 10.0},
+            ]}},
         )
         res_a = run_backtest(spec, ["000001"], "2026-01-02", "2026-01-06", bars=bars)
         res_b = run_backtest(spec, ["000001"], "2026-01-02", "2026-01-06", bars=altered_future_bars)
@@ -330,6 +372,10 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
         cn_lim = run_backtest(spec, ["000001"], "2026-01-02", "2026-01-05", market="CN", bars=limit_up_bars)
         self.assertEqual(cn_lim.trades[0]["status"], "SKIPPED")
         self.assertEqual(cn_lim.trades[0]["reason"], "price_limit_exceeded")
+        self.assertEqual(cn_lim.trades[0]["signal_date"], "2026-01-02")
+        self.assertEqual(cn_lim.trades[0]["signal_conditions"], [
+            {"field": "close", "op": ">", "actual": 10.1, "target": 10.0, "met": True},
+        ])
 
         # US mode has no price limit and 1-share buy lot
         us_spec = StrategySpec(
@@ -413,7 +459,7 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
                     strategy_dir=td,
                 )
                 res_mom = run_backtest(
-                    "cn_daily_momentum_sentiment",
+                    "cn_daily_price_momentum",
                     ["600900"],
                     "2026-03-02",
                     "2026-03-06",
@@ -508,6 +554,10 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
         filled_bbb = [t for t in res.trades if t["status"] == "FILLED" and t["symbol"] == "BBB"]
         self.assertEqual(len(filled_bbb), 1)
         self.assertEqual(filled_bbb[0]["date"], "2026-02-05")
+        self.assertEqual(filled_bbb[0]["signal_conditions"], [{
+            "field": "sentiment_score", "op": "cross_above", "met": True,
+            "actual": 1.0, "target": 0.5, "previous_actual": 0.0, "previous_target": 0.5,
+        }])
 
     def test_load_bars_from_duckdb_null_ohlc_and_multisource_dedup(self) -> None:
         con = jevdb.connect(":memory:")
@@ -556,7 +606,7 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as td:
                 res = run_backtest(
-                    "cn_daily_momentum_sentiment",
+                    "cn_daily_price_momentum",
                     ["000858"],
                     "2026-04-01",
                     "2026-04-03",
@@ -570,7 +620,7 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
 
     def test_compare_strategies_disjoint_dates_and_duplicate_ids(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ids = ["cn_daily_momentum_sentiment", "cn_daily_momentum_sentiment", "cn_mean_reversion_daily"]
+            ids = ["cn_daily_price_momentum", "cn_daily_price_momentum", "cn_mean_reversion_daily"]
             comp = compare_strategies(
                 ids,
                 ["000858", "601318"],
@@ -598,12 +648,11 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
                 final_equity=10200.0,
                 seed=42,
                 equity_curve=[
-                    {"date": "2026-01-01", "equity": 10000.0, "benchmark_equity": 10000.0, "drawdown": 0.0},
-                    {"date": "2026-01-02", "equity": 10200.0, "benchmark_equity": 10100.0, "drawdown": 0.0},
+                    {"date": "2026-01-01", "equity": 10000.0, "drawdown": 0.0},
+                    {"date": "2026-01-02", "equity": 10200.0, "drawdown": 0.0},
                 ],
                 trades=[],
                 metrics={},
-                benchmark_metrics={},
                 assumptions={},
                 reproducibility_hash="h1",
             )
@@ -619,31 +668,27 @@ class TestBacktestDeterminismAndComparison(unittest.TestCase):
                 final_equity=9800.0,
                 seed=42,
                 equity_curve=[
-                    {"date": "2026-01-03", "equity": 9900.0, "benchmark_equity": 10050.0, "drawdown": 0.01},
-                    {"date": "2026-01-04", "equity": 9800.0, "benchmark_equity": 10000.0, "drawdown": 0.02},
+                    {"date": "2026-01-03", "equity": 9900.0, "drawdown": 0.01},
+                    {"date": "2026-01-04", "equity": 9800.0, "drawdown": 0.02},
                 ],
                 trades=[],
                 metrics={},
-                benchmark_metrics={},
                 assumptions={},
                 reproducibility_hash="h2",
             )
-            eq_c, dd_c, b_c = _align_comparison_curves(["s1", "s2"], {"s1": r1, "s2": r2}, 10000.0)
+            eq_c, dd_c = _align_comparison_curves(["s1", "s2"], {"s1": r1, "s2": r2}, 10000.0)
             self.assertEqual(len(eq_c), 4)
             self.assertEqual(len(dd_c), 4)
-            self.assertEqual(len(b_c), 4)
             for row in eq_c:
-                self.assertIn("s1", row)
-                self.assertIn("s2", row)
-                self.assertIn("benchmark_equity", row)
+                self.assertEqual(set(row), {"date", "s1", "s2"})
             # s2 starts at initial_capital on Jan 1-2; s1 forward-fills 10200.0 on Jan 3-4
             self.assertEqual(eq_c[0]["s2"], 10000.0)
             self.assertEqual(eq_c[3]["s1"], 10200.0)
-            _assert_json_safe(self, {"eq": eq_c, "dd": dd_c, "bench": b_c})
+            _assert_json_safe(self, {"eq": eq_c, "dd": dd_c})
 
             # Empty bars still raises ValueError
             with self.assertRaises(ValueError):
-                compare_strategies(["cn_daily_momentum_sentiment"], ["000858"], "2030-01-01", "2030-01-10", bars=PRICES_CSV, strategy_dir=td)
+                compare_strategies(["cn_daily_price_momentum"], ["000858"], "2030-01-01", "2030-01-10", bars=PRICES_CSV, strategy_dir=td)
 
 
 class TestRiskMetrics(unittest.TestCase):

@@ -726,7 +726,7 @@ def test_T1_E3_06_mcp_data_and_paper_status_tools(e2e_mode: str, isolated_env: d
         assert isinstance(parsed, (dict, list))
     strat_blob = resps[3]["result"]["content"][0]["text"]
     assert "value_quality_margin_of_safety" in strat_blob
-    assert "cn_daily_momentum_sentiment" in strat_blob
+    assert "cn_daily_price_momentum" in strat_blob
 
 
 # ===========================================================================
@@ -985,7 +985,7 @@ def test_T1_E4_07_cli_subcommands_backtest_paper_serve_help(e2e_mode: str, isola
     assert "--port" in p_srv_help.stdout
 
     p_bt = subprocess.run(
-        [*base, "backtest", "--strategy-id", "cn_daily_momentum_sentiment", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
+        [*base, "backtest", "--strategy-id", "cn_daily_price_momentum", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -995,7 +995,7 @@ def test_T1_E4_07_cli_subcommands_backtest_paper_serve_help(e2e_mode: str, isola
     if p_bt.returncode != 0 and e2e_mode == "live":
         # Support alternative `--strategy` flag if M3 CLI names it `--strategy`
         p_bt = subprocess.run(
-            [*base, "backtest", "--strategy", "cn_daily_momentum_sentiment", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
+            [*base, "backtest", "--strategy", "cn_daily_price_momentum", "--symbols", "000858,601318", "--start-date", "2025-04-24", "--end-date", "2025-05-15"],
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,
@@ -1003,7 +1003,7 @@ def test_T1_E4_07_cli_subcommands_backtest_paper_serve_help(e2e_mode: str, isola
             check=False,
         )
     assert p_bt.returncode == 0, p_bt.stderr
-    assert "cn_daily_momentum_sentiment" in p_bt.stdout
+    assert "cn_daily_price_momentum" in p_bt.stdout
 
     p_pap = subprocess.run([*base, "paper", "status"], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
     if p_pap.returncode != 0 and e2e_mode == "live":
@@ -1060,7 +1060,7 @@ def test_T1_E5_01_builtin_strategies_cover_value_and_daily_quant(e2e_mode: str, 
     assert "value" in styles
     assert "quant_daily" in styles
     assert "value_quality_margin_of_safety" in ids
-    assert "cn_daily_momentum_sentiment" in ids
+    assert "cn_daily_price_momentum" in ids
 
 
 def test_T1_E5_02_save_and_reload_custom_agent_strategy(e2e_mode: str, isolated_env: dict[str, Path]):
@@ -1110,12 +1110,12 @@ def test_T1_E5_03_run_backtest_output_schema_and_invariants(e2e_mode: str, isola
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
         bt_mod = importlib.import_module("stock_research.quant.backtest")
-        res = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
+        res = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
         res = ch.run_backtest(
-            "cn_daily_momentum_sentiment",
+            "cn_daily_price_momentum",
             ["000858", "601318"],
             "2025-04-24",
             "2025-05-15",
@@ -1141,13 +1141,13 @@ def test_T1_E5_04_backtest_deterministic_reproducibility(e2e_mode: str, isolated
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
         bt_mod = importlib.import_module("stock_research.quant.backtest")
-        r1 = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
-        r2 = _to_dict(bt_mod.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
+        r1 = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
+        r2 = _to_dict(bt_mod.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN"))
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
-        r1 = ch.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
-        r2 = ch.run_backtest("cn_daily_momentum_sentiment", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        r1 = ch.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        r2 = ch.run_backtest("cn_daily_price_momentum", ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, 42, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
     assert r1["reproducibility_hash"] == r2["reproducibility_hash"]
     assert r1["equity_curve"] == r2["equity_curve"]
@@ -1156,7 +1156,7 @@ def test_T1_E5_04_backtest_deterministic_reproducibility(e2e_mode: str, isolated
 
 def test_T1_E5_05_compare_strategies_side_by_side(e2e_mode: str, isolated_env: dict[str, Path]):
     _prepare_bars_for_quant(e2e_mode, isolated_env)
-    sids = ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"]
+    sids = ["value_quality_margin_of_safety", "cn_daily_price_momentum"]
     if e2e_mode == "live":
         st_mod = importlib.import_module("stock_research.quant.strategies")
         st_mod.ensure_builtin_strategies()
@@ -1169,7 +1169,7 @@ def test_T1_E5_05_compare_strategies_side_by_side(e2e_mode: str, isolated_env: d
 
     blob = json.dumps(res, default=str)
     assert "value_quality_margin_of_safety" in blob
-    assert "cn_daily_momentum_sentiment" in blob
+    assert "cn_daily_price_momentum" in blob
 
 
 # ===========================================================================
@@ -1310,7 +1310,7 @@ def test_T1_E7_02_cn_buy_order_fees_slippage_and_t1_lock(e2e_mode: str, isolated
 
 def test_T1_E7_03_advance_day_unlocks_t1_and_cn_sell_stamp_duty(e2e_mode: str, isolated_env: dict[str, Path]):
     svc = _new_ledger(e2e_mode, isolated_env["ledger_db_path"])
-    svc.reset_account(100000.0)
+    svc.reset_account(100000.0, initial_date="2025-05-14")
     d1 = svc.get_account_summary()["current_date"]
     d2 = _next_day(d1, 1)
     buy_bar = {"open": 130.11, "high": 131.66, "low": 129.90, "close": 130.85, "prev_close": 129.05}
@@ -1399,6 +1399,17 @@ def _stop_web_backend(handle: tuple[str, Any]) -> None:
         obj.stop()
 
 
+def _seed_web_paper_bars(e2e_mode: str, db_path: Path) -> None:
+    if e2e_mode == "live":
+        from stock_research.storage.schema import db_session
+
+        with db_session(db_path) as con:
+            con.execute("""INSERT INTO market_bars VALUES
+                ('000858', 'CN', DATE '2025-05-14', 130.11, 131.66, 129.90, 130.85, 12000, 1570200, 'akshare_tx'),
+                ('000858', 'CN', DATE '2025-05-15', 130.15, 133.25, 129.29, 132.00, 12000, 1584000, 'akshare_tx')
+            """)
+
+
 def test_T1_E8_01_api_health_endpoint(e2e_mode: str, isolated_env: dict[str, Path]):
     handle, base_url = _start_web_backend(e2e_mode, isolated_env)
     try:
@@ -1428,6 +1439,7 @@ def test_T1_E8_02_api_market_endpoints(e2e_mode: str, isolated_env: dict[str, Pa
 
 
 def test_T1_E8_03_api_quant_and_paper_endpoints(e2e_mode: str, isolated_env: dict[str, Path]):
+    _seed_web_paper_bars(e2e_mode, isolated_env["db_path"])
     handle, base_url = _start_web_backend(e2e_mode, isolated_env)
     try:
         s1, st_data = _http_json("GET", f"{base_url}/api/quant/strategies")
@@ -1451,12 +1463,12 @@ def test_T1_E8_03_api_quant_and_paper_endpoints(e2e_mode: str, isolated_env: dic
         s1_after, st_after = _http_json("GET", f"{base_url}/api/quant/strategies")
         assert s1_after == 200 and "api_custom_mom" in json.dumps(st_after)
 
-        s2, bt_data = _http_json("POST", f"{base_url}/api/quant/backtest", {"strategy_id": "cn_daily_momentum_sentiment", "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"})
-        s3, cmp_data = _http_json("POST", f"{base_url}/api/quant/compare", {"strategy_ids": ["value_quality_margin_of_safety", "cn_daily_momentum_sentiment"], "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"})
+        s2, bt_data = _http_json("POST", f"{base_url}/api/quant/backtest", {"strategy_id": "cn_daily_price_momentum", "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"})
+        s3, cmp_data = _http_json("POST", f"{base_url}/api/quant/compare", {"strategy_ids": ["value_quality_margin_of_safety", "cn_daily_price_momentum"], "symbols": ["000858", "601318"], "start_date": "2025-04-24", "end_date": "2025-05-15"})
         s4, pr_data = _http_json("POST", f"{base_url}/api/quant/portfolio-risk", {"holdings": [{"symbol": "000858", "weight": 0.5}, {"symbol": "601318", "weight": 0.5}], "price_history": {"000858": [129.0, 130.0, 131.0], "601318": [50.0, 50.5, 51.0]}})
         assert all(s == 200 for s in (s2, s3, s4)) and bt_data and cmp_data and pr_data
 
-        _, reset_res = _http_json("POST", f"{base_url}/api/paper/reset", {"initial_capital": 100000.0})
+        _, reset_res = _http_json("POST", f"{base_url}/api/paper/reset", {"initial_capital": 100000.0, "initial_date": "2025-05-14"})
         _, acc0 = _http_json("GET", f"{base_url}/api/paper/account")
         d1 = acc0.get("current_date") or reset_res.get("current_date")
         d2 = _next_day(d1, 1)

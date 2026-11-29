@@ -126,12 +126,12 @@ export default function SettingsWorkspace({ onModelDefaultsChange }: { onModelDe
     <div className="settings-page">
       <header className="settings-heading">
         <h2>设置</h2>
-        <p className="muted">管理这台服务的默认配置。投研页的临时连接可以覆盖模型默认值。</p>
+        <p className="muted">管理这台服务的默认配置。投研智能体页面的临时连接可以覆盖模型默认值。</p>
       </header>
       <form onSubmit={handleSave}>
         <fieldset disabled={saving}>
           <section className="settings-section" aria-labelledby="setting-model">
-            <div><h3 id="setting-model">模型连接</h3><p>投研和行情新闻分析共用。</p></div>
+            <div><h3 id="setting-model">模型连接</h3><p>投研智能体和行情新闻分析共用。</p></div>
             <div className="settings-fields">
               <label className="field"><span>模型服务地址</span>
                 <input className="input" type="url" required maxLength={512} spellCheck={false}
@@ -152,7 +152,7 @@ export default function SettingsWorkspace({ onModelDefaultsChange }: { onModelDe
             </div>
           </section>
           <details className="settings-section settings-advanced">
-            <summary>高级设置 <small>语义查询</small></summary>
+            <summary>高级设置 <small>语义查询与模型超时</small></summary>
             <div className="settings-fields settings-numbers">
               {([
                 ["llm_batch_k", "批大小", 128, "1"],

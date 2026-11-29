@@ -252,7 +252,7 @@ $VENV_PY -m stock_research.cli ask "请从长期价值投资角度分析 000858�
 $VENV_PY -m stock_research.cli ask "Analyze AAPL long-term value investing fundamentals, SEC filings, and risks"
 
 # 场景 3：日频量化投资与策略对比
-$VENV_PY -m stock_research.cli ask "请基于 A 股日频数据对比 cn_daily_momentum_sentiment 与 cn_mean_reversion_daily 的回测收益与风险指标"
+$VENV_PY -m stock_research.cli ask "请基于 A 股日频数据对比 cn_daily_price_momentum 与 cn_mean_reversion_daily 的回测收益与风险指标"
 
 # 场景 4：机器可读 JSON 输出（含 tool_calls、verification、sources、answer）
 $VENV_PY -m stock_research.cli ask --json "我想知道最近3天a股电力行业的情况"
@@ -263,7 +263,7 @@ $VENV_PY -m stock_research.cli ask --json "我想知道最近3天a股电力行�
 ```bash
 # 1. 运行可复现历史回测（自动写入/读取内置策略，输出净值曲线与风险指标 JSON）
 $VENV_PY -m stock_research.cli backtest \
-  --strategy-id cn_daily_momentum_sentiment \
+  --strategy-id cn_daily_price_momentum \
   --symbols 000858,601318 \
   --start-date 2025-04-24 \
   --end-date 2025-05-15 \
@@ -327,7 +327,7 @@ cd /home/tao/JEVDB/stock_research/web && npm run dev
 |---|---|---|---|
 | `agent` | **1. 投研 Agent 工作台** | `GET /api/agent/stream` (SSE)、`POST /api/agent/query` | 在 `agent-input` 输入问题或点击预设示例，点击 `agent-submit`；依次观测 `tool-calls-panel` 实时工具轨迹、交叉核验徽标及 `agent-answer` 来源引用 |
 | `market` | **2. 行情与基本面** | `GET /api/market/bars`、`/api/market/sector`、`/api/market/fundamentals`、`/api/market/news`、`POST /api/market/ingest` | 查询或按需拉取 `000858`/`AAPL` 及板块（如 `电力`），查看 `market-chart` K线/成交量图、估值指标卡片、成分股表及新闻/EDGAR 公告 |
-| `quant` | **3. 量化回测与风控** | `GET/POST /api/quant/strategies`、`POST /api/quant/backtest`、`/api/quant/compare`、`/api/quant/portfolio-risk` | 勾选至少 2 个策略（如 `value_quality_margin_of_safety` 与 `cn_daily_momentum_sentiment`）或新建策略，查看 `backtest-chart` 多策略收益/回撤曲线、对比指标表及组合相关性热力图 |
+| `quant` | **3. 策略回测** | `GET /api/quant/strategies`、`POST /api/quant/compare` | 勾选策略（如 `value_quality_margin_of_safety` 与 `cn_daily_price_momentum`），查看净值、回撤和策略绩效。新闻情绪动量策略需要在「设置」中配置模型连接。 |
 | `paper` | **4. 模拟持仓与盈亏** | `GET /api/paper/account`、`POST /api/paper/order`、`/api/paper/advance-day`、`/api/paper/reset` | 提交买卖模拟订单、推进下一交易日解锁 T+1，查看 `paper-holdings` 持仓与可卖数量表、`paper-pnl-chart` 净值/盈亏曲线及委托/成交流水 |
 
 ### 4.7 步骤 7：运行单元测试与 4-Tier E2E 自动化验证

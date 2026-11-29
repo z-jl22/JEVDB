@@ -152,7 +152,7 @@ def test_T4_S3_daily_cn_quant_strategy_compare_and_multiday_t1_paper(e2e_mode: s
         )
         st_mod.save_strategy(spec)
         bt_mod = importlib.import_module("stock_research.quant.backtest")
-        cmp_res = _to_dict(bt_mod.compare_strategies(["agent_cn_daily_quant_e2e", "cn_daily_momentum_sentiment", "value_quality_margin_of_safety"], ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, "CN"))
+        cmp_res = _to_dict(bt_mod.compare_strategies(["agent_cn_daily_quant_e2e", "cn_daily_price_momentum", "value_quality_margin_of_safety"], ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, "CN"))
     else:
         from stock_research.tests.e2e import contract_harness as ch
         ch.ensure_builtin_strategies(isolated_env["strategy_dir"])
@@ -167,14 +167,14 @@ def test_T4_S3_daily_cn_quant_strategy_compare_and_multiday_t1_paper(e2e_mode: s
             source="agent",
         )
         ch.save_strategy(spec, isolated_env["strategy_dir"])
-        cmp_res = ch.compare_strategies(["agent_cn_daily_quant_e2e", "cn_daily_momentum_sentiment", "value_quality_margin_of_safety"], ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
+        cmp_res = ch.compare_strategies(["agent_cn_daily_quant_e2e", "cn_daily_price_momentum", "value_quality_margin_of_safety"], ["000858", "601318"], "2025-04-24", "2025-05-15", 100000.0, "CN", db_path=isolated_env["db_path"], strategy_dir=isolated_env["strategy_dir"])
 
     assert len(cmp_res["results"]) == 3
 
     # 3-day paper trading simulation with process restart persistence
     dbp = isolated_env["ledger_db_path"]
     svc1 = _new_ledger(e2e_mode, dbp)
-    svc1.reset_account(100000.0)
+    svc1.reset_account(100000.0, initial_date="2025-05-14")
     d1 = svc1.get_account_summary()["current_date"]
     d2 = _next_day(d1, 1)
     d3 = _next_day(d1, 2)

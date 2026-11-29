@@ -11,7 +11,7 @@ from typing import Any
 from stock_research.agent.pi_runner import run_research_query
 from stock_research.quant.backtest import load_bars_from_duckdb, run_backtest
 from stock_research.quant.ledger import PaperAccountService
-from stock_research.quant.strategies import ensure_builtin_strategies
+from stock_research.quant.strategies import PRICE_MOMENTUM_STRATEGY_ID, ensure_builtin_strategies
 from stock_research.storage.ingest.akshare_cn import (
     ingest_a_share_sector,
     ingest_a_share_stock,
@@ -281,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.set_defaults(func=_handle_ingest)
 
     p_bt = sub.add_parser("backtest", help="Run deterministic strategy backtest")
-    p_bt.add_argument("--strategy-id", "--strategy", dest="strategy_id", default="cn_daily_momentum_sentiment", help="Strategy ID")
+    p_bt.add_argument("--strategy-id", "--strategy", dest="strategy_id", default=PRICE_MOMENTUM_STRATEGY_ID, help="Strategy ID")
     p_bt.add_argument("--symbols", default="000858,601318", help="Comma-separated symbols")
     p_bt.add_argument("--start-date", default="2025-04-24", help="Start date (YYYY-MM-DD)")
     p_bt.add_argument("--end-date", default="2025-05-15", help="End date (YYYY-MM-DD)")

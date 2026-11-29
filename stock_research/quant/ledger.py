@@ -7,6 +7,7 @@ contention, while keeping an open connection only for ``":memory:"``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -24,6 +25,7 @@ import threading
 import time
 from typing import Any, Iterator
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -99,8 +101,15 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _today_iso() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+def paper_today(market: str = "CN") -> str:
+    zone = "America/New_York" if market == "US" else "Asia/Shanghai"
+    return datetime.now(ZoneInfo(zone)).date().isoformat()
+
+
+def _validate_paper_date(value: str, market: str = "CN") -> None:
+    today = paper_today(market)
+    if value > today:
+        raise ValueError(f"交易日期 {value} 不能晚于实际日期 {today}。")
 
 
 def _cents(value: float) -> float:
@@ -181,16 +190,22 @@ class PaperAccountService:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.default_initial_capital = _cents(float(initial_capital))
-        self.slippage_bps = float(slippage_bps)
-        self.slippage_rate = float(slippage_bps) / 10000.0
-        self.us_commission_rate = float(us_commission_rate)
-        self.us_min_commission = float(us_min_commission)
-        self.us_per_share_fee = float(us_per_share_fee)
+        self._default_fees = {
+            "slippage_bps": float(slippage_bps),
+            "cn_commission_rate": 0.0003,
+            "cn_min_commission": 5.0,
+            "cn_transfer_rate": 0.00001,
+            "cn_stamp_duty_rate": 0.0005,
+            "us_commission_rate": float(us_commission_rate),
+            "us_min_commission": float(us_min_commission),
+            "us_per_share_fee": float(us_per_share_fee),
+        }
         self.default_initial_date = (
             _parse_iso_date(initial_date)
             if initial_date is not None
-            else _today_iso()
+            else paper_today()
         )
+        _validate_paper_date(self.default_initial_date)
 
         self._lock = threading.RLock()
         self._mem_con: duckdb.DuckDBPyConnection | None = (
@@ -301,6 +316,12 @@ class PaperAccountService:
         self.close()
 
     def _create_tables(self, con: duckdb.DuckDBPyConnection) -> None:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS paper_fee_settings (
+                account_id VARCHAR PRIMARY KEY,
+                settings_json VARCHAR NOT NULL
+            )
+        """)
         con.execute(
             """
             CREATE TABLE IF NOT EXISTS account_meta (
@@ -434,11 +455,11 @@ class PaperAccountService:
                         SELECT COUNT(*) FROM information_schema.tables
                         WHERE table_name IN (
                             'account_meta', 'position_lots', 'orders',
-                            'fills', 'equity_snapshots', 'mark_prices'
+                            'fills', 'equity_snapshots', 'mark_prices', 'paper_fee_settings'
                         )
                         """
                     ).fetchone()
-                    if tbl_cnt and int(tbl_cnt[0]) == 6:
+                    if tbl_cnt and int(tbl_cnt[0]) == 7:
                         has_default = con.execute(
                             "SELECT 1 FROM account_meta WHERE account_id = 'default'"
                         ).fetchone()
@@ -487,19 +508,43 @@ class PaperAccountService:
                     ],
                 )
 
+    def _fee_overrides(self, con: duckdb.DuckDBPyConnection) -> dict[str, float]:
+        row = con.execute("SELECT settings_json FROM paper_fee_settings WHERE account_id = 'default'").fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def update_fee_settings(self, updates: dict[str, float]) -> dict[str, float]:
+        if not updates:
+            raise ValueError("请至少修改一项费用设置。")
+        for name, value in updates.items():
+            if name not in self._default_fees:
+                raise ValueError(f"未知费用设置：{name}")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} 必须为有限的非负数。")
+            if name.endswith("_rate") and value > 1:
+                raise ValueError(f"{name} 不能超过 100%。")
+            if name == "slippage_bps" and value >= 10_000:
+                raise ValueError("滑点必须小于 10000 基点。")
+            if name.endswith(("_commission", "_fee")) and value > 1e12:
+                raise ValueError(f"{name} 不能超过 1 万亿账户货币单位。")
+        with self._connect(write=True) as con:
+            overrides = self._fee_overrides(con) | updates
+            con.execute("INSERT OR REPLACE INTO paper_fee_settings VALUES ('default', ?)", [json.dumps(overrides)])
+            return self._default_fees | overrides
+
+    @staticmethod
     def _compute_fees(
-        self, market: str, side: str, quantity: int, fill_price: float
+        market: str, side: str, quantity: int, fill_price: float, fees: dict[str, float],
     ) -> tuple[float, float, float, float, float]:
         notional = _cents(quantity * fill_price)
         if market == "CN":
-            commission = _cents(max(5.0, notional * 0.0003))
-            transfer_fee = _cents(notional * 0.00001)
-            stamp_duty = _cents(notional * 0.0005) if side == "SELL" else 0.0
+            commission = _cents(max(fees["cn_min_commission"], notional * fees["cn_commission_rate"]))
+            transfer_fee = _cents(notional * fees["cn_transfer_rate"])
+            stamp_duty = _cents(notional * fees["cn_stamp_duty_rate"]) if side == "SELL" else 0.0
         else:
             commission = _cents(
                 max(
-                    self.us_min_commission,
-                    notional * self.us_commission_rate + quantity * self.us_per_share_fee,
+                    fees["us_min_commission"],
+                    notional * fees["us_commission_rate"] + quantity * fees["us_per_share_fee"],
                 )
             )
             transfer_fee = 0.0
@@ -730,8 +775,11 @@ class PaperAccountService:
             "positions": positions,
         }
 
-    def get_simplification_assumptions(self) -> dict[str, Any]:
+    def get_simplification_assumptions(self, fees: dict[str, float] | None = None) -> dict[str, Any]:
         """Return explicit documentation of paper-trading market rules and simplifications."""
+        if fees is None:
+            with self._connect(write=False) as con:
+                fees = self._default_fees | self._fee_overrides(con)
         return {
             "cn_a_share_rules": {
                 "t_plus": 1,
@@ -739,9 +787,9 @@ class PaperAccountService:
                 "sell_lot_size": "Multiple of 100, or exact odd-lot remainder closing",
                 "price_limit_default": 0.10,
                 "price_limit_override_supported": "Pass price_limit_rate (e.g. 0.05 ST, 0.20 ChiNext/STAR)",
-                "commission": "0.03% with RMB 5.00 minimum per order (buy & sell)",
-                "transfer_fee": "0.001% (both buy & sell)",
-                "stamp_duty": "0.05% (sell only)",
+                "commission": f"{fees['cn_commission_rate'] * 100:g}% with RMB {fees['cn_min_commission']:.2f} minimum per order (buy & sell)",
+                "transfer_fee": f"{fees['cn_transfer_rate'] * 100:g}% (both buy & sell)",
+                "stamp_duty": f"{fees['cn_stamp_duty_rate'] * 100:g}% (sell only)",
                 "tick_size": 0.01,
             },
             "us_equity_rules": {
@@ -749,13 +797,13 @@ class PaperAccountService:
                 "buy_lot_size": 1,
                 "sell_lot_size": 1,
                 "price_limit": None,
-                "commission_rate": self.us_commission_rate,
-                "min_commission": self.us_min_commission,
-                "per_share_fee": self.us_per_share_fee,
+                "commission_rate": fees["us_commission_rate"],
+                "min_commission": fees["us_min_commission"],
+                "per_share_fee": fees["us_per_share_fee"],
                 "tick_size": 0.01,
             },
             "execution_and_slippage": {
-                "slippage_bps": self.slippage_bps,
+                "slippage_bps": fees["slippage_bps"],
                 "fill_price_model": "BUY fills at ref*(1+slippage_bps/10000), SELL at ref*(1-slippage_bps/10000), rounded to tick; limit orders clamped by limit_price",
                 "bar_range_feasibility": "Fill rejected if fill_price lies outside [reference_bar.low, reference_bar.high]",
                 "cost_basis_accounting": "FIFO lot consumption including entry fees in lot cost basis",
@@ -782,6 +830,7 @@ class PaperAccountService:
             positions, mv, unrealized = self._build_positions_snapshot(con, str(cur_date), price_overrides)
             total_equity = _cents(float(cash) + mv)
             total_pnl = _cents(total_equity - float(init_cap))
+            fees = self._default_fees | self._fee_overrides(con)
             return {
                 "account_id": account_id,
                 "initial_capital": _cents(float(init_cap)),
@@ -799,7 +848,8 @@ class PaperAccountService:
                     "CN": {"t_plus": 1, "buy_lot": 100, "price_limit_rate": 0.10},
                     "US": {"t_plus": 0, "buy_lot": 1, "price_limit_rate": None},
                 },
-                "simplification_assumptions": self.get_simplification_assumptions(),
+                "fee_settings": fees,
+                "simplification_assumptions": self.get_simplification_assumptions(fees),
             }
 
     def _persist_rejection(
@@ -873,6 +923,8 @@ class PaperAccountService:
         reference_bar: dict[str, Any] | None = None,
         strategy_id: str | None = None,
         price_limit_rate: float | None = None,
+        *,
+        load_reference_bar: Callable[[str, str, str], dict[str, float] | None] | None = None,
     ) -> dict[str, Any]:
         """Validate, execute (or reject and audit-log), and persist a paper order."""
         sym = str(symbol or "").strip().upper()
@@ -942,6 +994,12 @@ class PaperAccountService:
                 return _reject("invalid_symbol", "Symbol must be non-empty")
             if mkt not in {"CN", "US"}:
                 return _reject("invalid_market", f"Unsupported market {market!r}; must be CN or US")
+            try:
+                _validate_paper_date(eff_date, mkt)
+            except ValueError as exc:
+                return _reject("invalid_trade_date", str(exc))
+            if load_reference_bar is not None and eff_date != cur_date:
+                return _reject("invalid_trade_date", f"请先将模拟交易日推进到 {eff_date} 再下单。")
             if side_norm not in {"BUY", "SELL"}:
                 return _reject("invalid_side", f"Invalid side {side!r}; must be BUY or SELL")
             if otype_norm not in {"market", "limit"}:
@@ -976,6 +1034,14 @@ class PaperAccountService:
                         "invalid_price_limit_rate",
                         f"price_limit_rate must be a finite number in [0.0, 1.0), got {price_limit_rate!r}",
                     )
+
+            if load_reference_bar is not None:
+                try:
+                    reference_bar = load_reference_bar(sym, mkt, eff_date)
+                except ValueError as exc:
+                    return _reject("missing_reference_price", str(exc))
+                if reference_bar is None:
+                    return _reject("missing_reference_price", f"{mkt} {sym} 在 {eff_date} 没有实际日线行情。")
 
             bar_open = bar_high = bar_low = bar_close = bar_price = bar_prev_close = None
             if reference_bar is not None:
@@ -1040,8 +1106,11 @@ class PaperAccountService:
                 assert safe_limit is not None
                 fill_ref = safe_limit
 
-            prev_close = bar_prev_close if bar_prev_close is not None else mark_prev
-            raw_slipped = _slipped_price(fill_ref, self.slippage_rate, side_norm, _TICK_SIZE)
+            prev_close = bar_prev_close
+            if prev_close is None and load_reference_bar is None:
+                prev_close = mark_prev
+            fees = self._default_fees | self._fee_overrides(con)
+            raw_slipped = _slipped_price(fill_ref, fees["slippage_bps"] / 10_000, side_norm, _TICK_SIZE)
 
             # CN price limit check
             upper_lim = lower_lim = None
@@ -1102,7 +1171,7 @@ class PaperAccountService:
                 )
 
             notional, commission, transfer_fee, stamp_duty, total_fee = self._compute_fees(
-                mkt, side_norm, quantity, fill_price
+                mkt, side_norm, quantity, fill_price, fees
             )
 
             # Position & lot checks for SELL; cash check for BUY
@@ -1315,9 +1384,14 @@ class PaperAccountService:
         self,
         new_date: str | date,
         mark_prices: dict[Any, Any] | None = None,
+        *,
+        load_market_session: Callable[
+            [str, set[tuple[str, str]]], tuple[str, dict[tuple[str, str], dict[str, float]]],
+        ] | None = None,
     ) -> dict[str, Any]:
         """Advance ledger date, unlock prior-day CN T+1 lots, update marks, and snapshot equity."""
         target_date = _parse_iso_date(new_date)
+        _validate_paper_date(target_date)
         with self._connect(write=True) as con:
             meta = con.execute(
                 "SELECT cash, realized_pnl, current_date FROM account_meta WHERE account_id = 'default'"
@@ -1354,7 +1428,7 @@ class PaperAccountService:
                     "prev_close": p_px,
                 }
 
-            if target_date > cur_date:
+            if target_date > cur_date and load_market_session is None:
                 for (sym, mkt), info in mark_map.items():
                     if info["price_date"] < target_date:
                         info["prev_close"] = info["close_price"]
@@ -1364,6 +1438,10 @@ class PaperAccountService:
             held_rows = con.execute(
                 "SELECT DISTINCT symbol, market FROM position_lots WHERE remaining_qty > 0"
             ).fetchall()
+            if load_market_session is not None:
+                if target_date == cur_date:
+                    raise ValueError(f"目标日期必须晚于当前模拟交易日 {cur_date}。")
+                target_date, mark_prices = load_market_session(target_date, set(held_rows))
             held_markets: dict[str, set[str]] = {}
             for r in held_rows:
                 h_sym = str(r[0]).strip().upper()
@@ -1411,6 +1489,8 @@ class PaperAccountService:
                     prev_close: float | None = _parse_mark_price_value(
                         explicit_prev, f"prev_close for {sym}"
                     )
+                elif load_market_session is not None:
+                    prev_close = None
                 else:
                     prev_close = (
                         prev_info["prev_close"]
@@ -1467,6 +1547,7 @@ class PaperAccountService:
             if initial_date is not None
             else self.default_initial_date
         )
+        _validate_paper_date(init_dt)
         now = _utc_now_iso()
         with self._connect(write=True) as con:
             con.execute("DELETE FROM position_lots")

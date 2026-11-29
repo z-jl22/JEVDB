@@ -152,8 +152,13 @@ export interface NewsItem {
   url?: string | null;
   source?: string | null;
   sentiment_label?: string | null;
-  sentiment?: "positive" | "negative" | "neutral" | "insufficient";
-  sentiment_source?: "model" | "stored" | "keyword";
+  sentiment?: "positive" | "negative" | "neutral" | "insufficient" | null;
+  sentiment_source?: "model" | "stored" | "keyword" | null;
+}
+
+export interface BacktestNewsItem extends NewsItem {
+  analysis_status: "analyzed" | "cached" | "pending" | "outside_window";
+  fetched: boolean;
 }
 
 export interface StrategySpec {
@@ -184,7 +189,48 @@ export interface BacktestMetrics {
   turnover?: number;
 }
 
-export interface BacktestResult {
+export interface BacktestNewsAnalysis {
+  status: "complete" | "unconfigured" | "unavailable";
+  total: number;
+  analyzed: number;
+  cached: number;
+  excluded: number;
+  fetched?: number;
+  fetch_errors?: number;
+}
+
+export interface BacktestSignalCondition {
+  field: string;
+  op: string;
+  actual: unknown;
+  target: unknown;
+  met: boolean;
+  reference?: string;
+  previous_actual?: unknown;
+  previous_target?: unknown;
+}
+
+export interface BacktestTrade {
+  date: string;
+  symbol: string;
+  side: "BUY" | "SELL";
+  status: "FILLED" | "SKIPPED";
+  quantity: number;
+  price: number;
+  reason: string;
+  signal_reason?: string;
+  signal_date?: string;
+  signal_conditions?: BacktestSignalCondition[];
+}
+
+interface BacktestBarCoverage {
+  auto_fetched_symbols?: string[];
+  skipped_symbols?: string[];
+  missing_bar_sessions?: Record<string, number>;
+  estimated_bar_calendar?: boolean;
+}
+
+export interface BacktestResult extends BacktestBarCoverage {
   strategy_id: string;
   strategy_name: string;
   style: string;
@@ -197,17 +243,20 @@ export interface BacktestResult {
   equity_curve: Array<{
     date: string;
     equity: number;
-    benchmark_equity?: number;
     drawdown?: number;
   }>;
-  trades: Array<Record<string, unknown>>;
+  trades: BacktestTrade[];
   metrics: BacktestMetrics;
+  assumptions?: { model_news_coverage?: { days_with_labels: number; days_checked: number } };
   reproducibility_hash: string;
+  news_analysis?: BacktestNewsAnalysis;
+  news_items?: BacktestNewsItem[];
 }
 
-export interface CompareResult {
+export interface CompareResult extends BacktestBarCoverage {
   strategy_ids: string[];
   symbols: string[];
+  market: string;
   start_date: string;
   end_date: string;
   results: Record<string, BacktestResult>;
@@ -221,23 +270,11 @@ export interface CompareResult {
     annualized_return?: number;
     win_rate?: number;
   }>;
-  aligned_equity_curves: Array<{ date: string; benchmark_equity?: number } & Record<string, number | string>>;
+  aligned_equity_curves: Array<{ date: string } & Record<string, number | string>>;
   aligned_drawdown_curves: Array<{ date: string } & Record<string, number | string>>;
-  benchmark_curve: Array<{ date: string; equity: number }>;
-  auto_fetched_symbols?: string[];
-}
-
-export interface PortfolioRiskResult {
-  portfolio_volatility: number;
-  var_95: number;
-  cvar_95: number;
-  hhi: number;
-  effective_n?: number;
-  concentration_level?: string;
-  correlation_matrix: Record<string, Record<string, number>>;
-  weights?: Record<string, number>;
-  sector_exposure?: Record<string, number>;
-  warnings?: string[];
+  news_analysis?: BacktestNewsAnalysis;
+  news_items?: BacktestNewsItem[];
+  skipped_strategies?: Record<string, string>;
 }
 
 export interface PaperPosition {
@@ -289,6 +326,17 @@ export interface PaperEquityPoint {
   unrealized_pnl: number;
 }
 
+export interface PaperFeeSettings {
+  slippage_bps: number;
+  cn_commission_rate: number;
+  cn_min_commission: number;
+  cn_transfer_rate: number;
+  cn_stamp_duty_rate: number;
+  us_commission_rate: number;
+  us_min_commission: number;
+  us_per_share_fee: number;
+}
+
 export interface PaperAccountResponse {
   account_id: string;
   initial_capital: number;
@@ -299,6 +347,9 @@ export interface PaperAccountResponse {
   unrealized_pnl: number;
   total_pnl: number;
   current_date: string;
+  market_today?: Record<"CN" | "US", string>;
+  next_trade_dates: Record<"CN" | "US", string | null>;
+  fee_settings?: PaperFeeSettings;
   positions: PaperPosition[];
   market_rules?: Record<string, unknown>;
   simplification_assumptions?: string[];
@@ -342,6 +393,13 @@ function formatApiErrorDetail(rawDetail: unknown, fallbackStatus: number): strin
   return rawDetail == null ? `HTTP ${fallbackStatus}` : String(rawDetail);
 }
 
+export class ApiError extends Error {
+  constructor(message: string, readonly payload: unknown) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -364,7 +422,7 @@ export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
       data && typeof data === "object" && "detail" in data
         ? formatApiErrorDetail((data as { detail: unknown }).detail, res.status)
         : `HTTP ${res.status}`;
-    throw new Error(detail);
+    throw new ApiError(detail, data);
   }
   return data as T;
 }
